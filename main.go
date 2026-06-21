@@ -60,11 +60,15 @@ type VPS struct {
 	Dead    bool
 
 	// 内部状态
-	client    *ssh.Client
-	clientMu  sync.Mutex
-	prevCPU   cpuSample
-	prevNet   NetSample
-	failCount int
+	client        *ssh.Client
+	clientMu      sync.Mutex
+	prevCPU       cpuSample
+	prevNet       NetSample
+	failCount     int
+	keepaliveDone chan struct{} // 用于控制 keepalive 协程优雅退出
+
+	// UI 相关
+	cells []*tview.TableCell // 预分配表格行，避免重复分配内存
 }
 
 type cpuSample struct {
@@ -79,15 +83,10 @@ type NetSample struct {
 	Time    time.Time
 }
 
-// 远端采集命令优化：
-// 1. 去掉 bash 包裹，直接执行。SSH 默认非交互式不加载 .bashrc。
-// 2. 兼容 Alpine/Busybox (无 bash 环境也可运行)
-// 3. 不再使用 sleep 1，CPU 差值在本地计算
-// 4. df 使用 POSIX 标准 -P
-// 5. 网络流量过滤掉 lo/docker/veth/br- 网卡，将网络传输压缩到极致
+// 远端采集命令优化
 const remoteCmd = `echo "=S="; head -n 1 /proc/stat; ` +
-	`echo "=M="; grep -E "^(MemTotal|MemAvailable|MemFree|Cached):" /proc/meminfo; ` +
-	`echo "=D="; df -P / 2>/dev/null | tail -n 1 | awk "{print \$5}"; ` +
+	`echo "=M="; grep -E "^(MemTotal|MemAvailable|MemFree|Cached|Buffers):" /proc/meminfo; ` +
+	`echo "=D="; df -P / 2>/dev/null | tail -n 1 | awk '{print $5}'; ` +
 	`echo "=U="; head -n 1 /proc/uptime; ` +
 	`echo "=N="; cat /proc/net/dev | grep -vE "lo:|docker|veth|br-"`
 
@@ -117,7 +116,7 @@ func loadConfig(path string) (*Config, error) {
 		cfg.RefreshInterval = 5
 	}
 	if cfg.MaxRefreshCount == 0 {
-		cfg.MaxRefreshCount = -1 // 0 表示无限刷新
+		cfg.MaxRefreshCount = -1
 	}
 	if cfg.MaxConcurrency == 0 {
 		cfg.MaxConcurrency = 20
@@ -169,7 +168,7 @@ func buildSSHConfig(cfg *Config, server ServerConfig) (*ssh.ClientConfig, error)
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: cb.callback,
 		Timeout:         time.Duration(cfg.ConnectTimeout) * time.Second,
-		ClientVersion:   "SSH-2.0-OpenSSH_9.6", // 伪装 ClientVersion
+		ClientVersion:   "SSH-2.0-OpenSSH_9.6",
 	}, nil
 }
 
@@ -197,16 +196,13 @@ func (t *tofuCallback) callback(hostname string, remote net.Addr, key ssh.Public
 		addr = host
 	}
 
-	// 1. 检查内存缓存
 	if pinned, ok := t.cache[addr]; ok {
 		if !bytes.Equal(pinned.Marshal(), key.Marshal()) {
-			fmt.Fprintf(os.Stderr, "  [warn] host key changed in memory for %s. Accepting new key.\n", addr)
-			t.cache[addr] = key
+			return fmt.Errorf("CRITICAL: host key changed in memory for %s! Possible MITM attack. Refusing connection.", addr)
 		}
 		return nil
 	}
 
-	// 2. 检查 known_hosts 文件
 	existingKey, err := t.loadFromKnownHosts(addr)
 	if err != nil {
 		return err
@@ -217,16 +213,9 @@ func (t *tofuCallback) callback(hostname string, remote net.Addr, key ssh.Public
 			t.cache[addr] = key
 			return nil
 		}
-
-		fmt.Fprintf(os.Stderr, "  [warn] host key mismatch for %s in known_hosts. Server may have been reinstalled. Updating key...\n", addr)
-		if err := t.updateKnownHosts(addr, key); err != nil {
-			return fmt.Errorf("failed to update known_hosts for %s: %w", addr, err)
-		}
-		t.cache[addr] = key
-		return nil
+		return fmt.Errorf("CRITICAL: host key mismatch for %s! Possible MITM attack. Refusing connection. (Run 'ssh-keygen -R %s' to clear old key)", addr, addr)
 	}
 
-	// 3. 首次连接：写入 known_hosts
 	fmt.Fprintf(os.Stderr, "  [info] first connection to %s. Adding to known_hosts.\n", addr)
 	if err := t.appendToKnownHosts(addr, key); err != nil {
 		fmt.Fprintf(os.Stderr, "  [warn] failed to persist host key for %s: %v\n", addr, err)
@@ -275,48 +264,6 @@ func (t *tofuCallback) loadFromKnownHosts(addr string) (ssh.PublicKey, error) {
 	return nil, nil
 }
 
-// updateKnownHosts 重写 known_hosts 文件，删除指定 addr 的旧记录，写入新记录
-func (t *tofuCallback) updateKnownHosts(addr string, key ssh.PublicKey) error {
-	if t.knownHostsPath == "" {
-		return nil
-	}
-	data, err := os.ReadFile(t.knownHostsPath)
-	if err != nil {
-		return err
-	}
-
-	var newLines []string
-	for _, line := range strings.Split(string(data), "\n") {
-		trimmedLine := strings.TrimSpace(line)
-		if trimmedLine == "" || strings.HasPrefix(trimmedLine, "#") {
-			newLines = append(newLines, line)
-			continue
-		}
-		fields := strings.Fields(trimmedLine)
-		if len(fields) < 3 {
-			newLines = append(newLines, line)
-			continue
-		}
-		hosts := strings.Split(fields[0], ",")
-		isMatch := false
-		for _, h := range hosts {
-			if strings.TrimSpace(h) == addr {
-				isMatch = true
-				break
-			}
-		}
-		if !isMatch {
-			newLines = append(newLines, line)
-		}
-	}
-
-	newKeyLine := fmt.Sprintf("%s %s %s", addr, key.Type(), base64.StdEncoding.EncodeToString(key.Marshal()))
-	newLines = append(newLines, newKeyLine)
-
-	content := strings.Join(newLines, "\n")
-	return os.WriteFile(t.knownHostsPath, []byte(content), 0600)
-}
-
 func (t *tofuCallback) appendToKnownHosts(addr string, key ssh.PublicKey) error {
 	if t.knownHostsPath == "" {
 		return nil
@@ -338,6 +285,13 @@ func dialWithTimeout(addr string, config *ssh.ClientConfig, timeout time.Duratio
 	if err != nil {
 		return nil, err
 	}
+
+	// 【修复】开启系统级 TCP KeepAlive，防止底层网络假死
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		tcpConn.SetKeepAlive(true)
+		tcpConn.SetKeepAlivePeriod(30 * time.Second)
+	}
+
 	deadline := time.Now().Add(timeout)
 	if err := conn.SetDeadline(deadline); err != nil {
 		conn.Close()
@@ -357,32 +311,55 @@ func (v *VPS) getClient(config *ssh.ClientConfig, connectTimeout time.Duration) 
 	defer v.clientMu.Unlock()
 
 	if v.client != nil {
-		// 优化：不再创建 NewSession 检测，直接发送 keepalive 请求测试连接活性
-		_, _, err := v.client.SendRequest("keepalive@openssh.com", true, nil)
-		if err == nil {
-			return v.client, nil
+		// 【修复】防止 TCP 假死导致 SendRequest 长时间阻塞，加入 2 秒超时检测
+		okCh := make(chan bool, 1)
+		go func() {
+			_, _, err := v.client.SendRequest("keepalive@openssh.com", true, nil)
+			okCh <- (err == nil)
+		}()
+
+		select {
+		case ok := <-okCh:
+			if ok {
+				return v.client, nil
+			}
+		case <-time.After(2 * time.Second):
+			// 2秒内未响应，判定为死链
+		}
+
+		// 连接异常，清理旧的协程和连接
+		if v.keepaliveDone != nil {
+			close(v.keepaliveDone)
+			v.keepaliveDone = nil
 		}
 		v.client.Close()
 		v.client = nil
 	}
 
-	addr := fmt.Sprintf("%s:%d", v.Host, v.Port)
+	addr := net.JoinHostPort(v.Host, strconv.Itoa(v.Port))
 	client, err := dialWithTimeout(addr, config, connectTimeout)
 	if err != nil {
 		return nil, err
 	}
-	go v.keepalive(client)
+
+	v.keepaliveDone = make(chan struct{})
+	go v.keepalive(client, v.keepaliveDone)
 	v.client = client
 	return client, nil
 }
 
-func (v *VPS) keepalive(client *ssh.Client) {
+func (v *VPS) keepalive(client *ssh.Client, done <-chan struct{}) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-		if err != nil {
+	for {
+		select {
+		case <-done:
 			return
+		case <-ticker.C:
+			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			if err != nil {
+				return
+			}
 		}
 	}
 }
@@ -390,6 +367,12 @@ func (v *VPS) keepalive(client *ssh.Client) {
 func (v *VPS) closeClient() {
 	v.clientMu.Lock()
 	defer v.clientMu.Unlock()
+
+	if v.keepaliveDone != nil {
+		close(v.keepaliveDone)
+		v.keepaliveDone = nil
+	}
+
 	if v.client != nil {
 		v.client.Close()
 		v.client = nil
@@ -400,6 +383,7 @@ func (v *VPS) closeClient() {
 func runWithTimeout(ctx context.Context, session *ssh.Session, cmd string, timeout time.Duration) (string, error) {
 	pr, pw := io.Pipe()
 	session.Stdout = pw
+	session.Stderr = io.Discard // 丢弃 stderr，防止管道阻塞
 
 	done := make(chan struct{})
 	var runErr error
@@ -428,7 +412,7 @@ func runWithTimeout(ctx context.Context, session *ssh.Session, cmd string, timeo
 		case <-time.After(1 * time.Second):
 		}
 		return "", fmt.Errorf("command timed out after %v", timeout)
-	case <-ctx.Done(): // 支持被 Context 取消（如 Ctrl+C）
+	case <-ctx.Done():
 		session.Close()
 		select {
 		case <-done:
@@ -453,7 +437,6 @@ func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, conn
 		client, derr := vps.getClient(sshConfig, connectTimeout)
 		if derr != nil {
 			err = derr
-			// 优化：使用 select 等待，避免强行阻塞 1 秒导致无法迅速响应 Ctrl+C
 			select {
 			case <-ctx.Done():
 				return
@@ -465,6 +448,11 @@ func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, conn
 		if serr != nil {
 			err = serr
 			vps.clientMu.Lock()
+			// 【修复】清理协程泄露
+			if vps.keepaliveDone != nil {
+				close(vps.keepaliveDone)
+				vps.keepaliveDone = nil
+			}
 			if vps.client != nil {
 				vps.client.Close()
 				vps.client = nil
@@ -587,7 +575,7 @@ func calcCPU(vps *VPS, stat string) string {
 }
 
 func calcMem(info string) string {
-	var total, available, memFree, cached uint64
+	var total, available, memFree, cached, buffers uint64
 	hasAvailable := false
 	for _, line := range strings.Split(info, "\n") {
 		fields := strings.Fields(line)
@@ -605,13 +593,15 @@ func calcMem(info string) string {
 			memFree = val
 		case "Cached:":
 			cached = val
+		case "Buffers:":
+			buffers = val
 		}
 	}
 	if total == 0 {
 		return "0%"
 	}
 	if !hasAvailable {
-		available = memFree + cached
+		available = memFree + cached + buffers
 	}
 	usage := float64(total-available) / float64(total) * 100
 	return fmt.Sprintf("%d%%", int(usage+0.5))
@@ -653,7 +643,6 @@ func parseNetDev(output string) (rx, tx uint64) {
 		}
 		parts := strings.SplitN(line, ":", 2)
 		iface := strings.TrimSpace(parts[0])
-		// 本地二次过滤兜底
 		if iface == "lo" ||
 			strings.HasPrefix(iface, "docker") ||
 			strings.HasPrefix(iface, "veth") ||
@@ -701,8 +690,7 @@ func formatBytes(b uint64) string {
 
 // ==================== UI 渲染 ====================
 
-func updateTable(table *tview.Table, vpsList []VPS) {
-	table.Clear()
+func initTable(table *tview.Table, vpsList []VPS) {
 	headers := []string{"HOST", "CPU", "MEM", "DSK", "UP", "RX/s", "TX/s", "RX Tot", "TX Tot"}
 	for i, h := range headers {
 		cell := tview.NewTableCell(h).
@@ -716,8 +704,24 @@ func updateTable(table *tview.Table, vpsList []VPS) {
 		table.SetCell(0, i, cell)
 	}
 
-	for i, v := range vpsList {
+	for i := range vpsList {
 		row := i + 1
+		vpsList[i].cells = make([]*tview.TableCell, 9)
+		for c := 0; c < 9; c++ {
+			cell := tview.NewTableCell("")
+			if c == 0 || c == 4 {
+				cell.SetAlign(tview.AlignLeft)
+			} else {
+				cell.SetAlign(tview.AlignRight)
+			}
+			vpsList[i].cells[c] = cell
+			table.SetCell(row, c, cell)
+		}
+	}
+}
+
+func updateTable(vpsList []VPS) {
+	for _, v := range vpsList {
 		var color tcell.Color = tcell.ColorWhite
 		if v.Dead {
 			color = tcell.ColorRed
@@ -725,48 +729,28 @@ func updateTable(table *tview.Table, vpsList []VPS) {
 			color = tcell.ColorYellow
 		}
 
-		nameCell := tview.NewTableCell(v.Name).SetTextColor(color)
-
-		var cpuCell, memCell, dskCell, upCell, rxCell, txCell, rxTotCell, txTotCell *tview.TableCell
+		v.cells[0].SetText(v.Name).SetTextColor(color)
 
 		if v.Dead {
-			cpuCell = tview.NewTableCell("DEAD").SetTextColor(color)
-			memCell = tview.NewTableCell("").SetTextColor(color)
-			dskCell = tview.NewTableCell("").SetTextColor(color)
-			upCell = tview.NewTableCell("").SetTextColor(color)
-			rxCell = tview.NewTableCell("").SetTextColor(color)
-			txCell = tview.NewTableCell("").SetTextColor(color)
-			rxTotCell = tview.NewTableCell("").SetTextColor(color)
-			txTotCell = tview.NewTableCell("").SetTextColor(color)
+			v.cells[1].SetText("DEAD").SetTextColor(color)
+			for c := 2; c < 9; c++ {
+				v.cells[c].SetText("").SetTextColor(color)
+			}
 		} else if !v.Online {
-			cpuCell = tview.NewTableCell("ERR").SetTextColor(color)
-			memCell = tview.NewTableCell("").SetTextColor(color)
-			dskCell = tview.NewTableCell("").SetTextColor(color)
-			upCell = tview.NewTableCell("").SetTextColor(color)
-			rxCell = tview.NewTableCell("").SetTextColor(color)
-			txCell = tview.NewTableCell("").SetTextColor(color)
-			rxTotCell = tview.NewTableCell("").SetTextColor(color)
-			txTotCell = tview.NewTableCell("").SetTextColor(color)
+			v.cells[1].SetText("ERR").SetTextColor(color)
+			for c := 2; c < 9; c++ {
+				v.cells[c].SetText("").SetTextColor(color)
+			}
 		} else {
-			cpuCell = tview.NewTableCell(v.CPU).SetTextColor(tcell.ColorGreen).SetAlign(tview.AlignRight)
-			memCell = tview.NewTableCell(v.Mem).SetTextColor(tcell.ColorGreen).SetAlign(tview.AlignRight)
-			dskCell = tview.NewTableCell(v.Disk).SetTextColor(tcell.ColorGreen).SetAlign(tview.AlignRight)
-			upCell = tview.NewTableCell(v.Uptime).SetTextColor(tcell.ColorWhite).SetAlign(tview.AlignLeft)
-			rxCell = tview.NewTableCell(v.RXSpeed).SetTextColor(tcell.ColorLightBlue).SetAlign(tview.AlignRight)
-			txCell = tview.NewTableCell(v.TXSpeed).SetTextColor(tcell.ColorLightGreen).SetAlign(tview.AlignRight)
-			rxTotCell = tview.NewTableCell(v.RXTotal).SetTextColor(tcell.ColorWhite).SetAlign(tview.AlignRight)
-			txTotCell = tview.NewTableCell(v.TXTotal).SetTextColor(tcell.ColorWhite).SetAlign(tview.AlignRight)
+			v.cells[1].SetText(v.CPU).SetTextColor(tcell.ColorGreen)
+			v.cells[2].SetText(v.Mem).SetTextColor(tcell.ColorGreen)
+			v.cells[3].SetText(v.Disk).SetTextColor(tcell.ColorGreen)
+			v.cells[4].SetText(v.Uptime).SetTextColor(tcell.ColorWhite)
+			v.cells[5].SetText(v.RXSpeed).SetTextColor(tcell.ColorLightBlue)
+			v.cells[6].SetText(v.TXSpeed).SetTextColor(tcell.ColorLightGreen)
+			v.cells[7].SetText(v.RXTotal).SetTextColor(tcell.ColorWhite)
+			v.cells[8].SetText(v.TXTotal).SetTextColor(tcell.ColorWhite)
 		}
-
-		table.SetCell(row, 0, nameCell)
-		table.SetCell(row, 1, cpuCell)
-		table.SetCell(row, 2, memCell)
-		table.SetCell(row, 3, dskCell)
-		table.SetCell(row, 4, upCell)
-		table.SetCell(row, 5, rxCell)
-		table.SetCell(row, 6, txCell)
-		table.SetCell(row, 7, rxTotCell)
-		table.SetCell(row, 8, txTotCell)
 	}
 }
 
@@ -850,6 +834,9 @@ func main() {
 		SetTitleAlign(tview.AlignLeft).
 		SetBorder(true)
 
+	// 【修复死锁】直接同步初始化表格，不要使用 QueueUpdateDraw，否则在 Run() 前会死锁
+	initTable(table, vpsList)
+
 	// 捕获 Ctrl+C 信号
 	go func() {
 		<-sigCh
@@ -869,10 +856,19 @@ func main() {
 
 	// 启动后台采集与刷新逻辑
 	go func() {
+		// 【修复死锁】安全更新 UI 的包装函数，退出阶段不再调用 QueueUpdateDraw
+		drawIfNotDone := func() {
+			select {
+			case <-ctx.Done():
+			default:
+				app.QueueUpdateDraw(func() {
+					updateTable(vpsList)
+				})
+			}
+		}
+
 		collectAll(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
-		app.QueueUpdateDraw(func() {
-			updateTable(table, vpsList)
-		})
+		drawIfNotDone()
 
 		ticker := time.NewTicker(time.Duration(cfg.RefreshInterval) * time.Second)
 		defer ticker.Stop()
@@ -885,9 +881,7 @@ func main() {
 			case <-ticker.C:
 			}
 			if cfg.MaxRefreshCount > 0 && count >= cfg.MaxRefreshCount {
-				app.QueueUpdateDraw(func() {
-					updateTable(table, vpsList)
-				})
+				drawIfNotDone()
 				app.Stop()
 				return
 			}
@@ -895,9 +889,7 @@ func main() {
 				reprobeDead(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
 			}
 			collectAll(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
-			app.QueueUpdateDraw(func() {
-				updateTable(table, vpsList)
-			})
+			drawIfNotDone()
 			count++
 		}
 	}()
