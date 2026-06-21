@@ -17,8 +17,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jedib0t/go-pretty/v6/table"
-	"github.com/jedib0t/go-pretty/v6/text"
+	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/tview"
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
 )
@@ -79,17 +79,17 @@ type NetSample struct {
 	Time    time.Time
 }
 
-// 远端采集命令：
+// 远端采集命令优化：
 // 1. 去掉 bash 包裹，直接执行。SSH 默认非交互式不加载 .bashrc。
 // 2. 兼容 Alpine/Busybox (无 bash 环境也可运行)
 // 3. 不再使用 sleep 1，CPU 差值在本地计算
 // 4. df 使用 POSIX 标准 -P
-// 5. 只取必要行，将网络传输压缩到极致
+// 5. 网络流量过滤掉 lo/docker/veth/br- 网卡，将网络传输压缩到极致
 const remoteCmd = `echo "=S="; head -n 1 /proc/stat; ` +
 	`echo "=M="; grep -E "^(MemTotal|MemAvailable|MemFree|Cached):" /proc/meminfo; ` +
 	`echo "=D="; df -P / 2>/dev/null | tail -n 1 | awk "{print \$5}"; ` +
 	`echo "=U="; head -n 1 /proc/uptime; ` +
-	`echo "=N="; cat /proc/net/dev`
+	`echo "=N="; cat /proc/net/dev | grep -vE "lo:|docker|veth|br-"`
 
 func loadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
@@ -200,7 +200,6 @@ func (t *tofuCallback) callback(hostname string, remote net.Addr, key ssh.Public
 	// 1. 检查内存缓存
 	if pinned, ok := t.cache[addr]; ok {
 		if !bytes.Equal(pinned.Marshal(), key.Marshal()) {
-			// 内存中不匹配，可能是 VPS 刚重装，更新内存缓存
 			fmt.Fprintf(os.Stderr, "  [warn] host key changed in memory for %s. Accepting new key.\n", addr)
 			t.cache[addr] = key
 		}
@@ -215,16 +214,12 @@ func (t *tofuCallback) callback(hostname string, remote net.Addr, key ssh.Public
 
 	if existingKey != nil {
 		if bytes.Equal(existingKey.Marshal(), key.Marshal()) {
-			// 完全匹配
 			t.cache[addr] = key
 			return nil
 		}
 
-		// 发现 known_hosts 里的记录不匹配！
-		// 打印警告，并自动更新 known_hosts 文件
 		fmt.Fprintf(os.Stderr, "  [warn] host key mismatch for %s in known_hosts. Server may have been reinstalled. Updating key...\n", addr)
 		if err := t.updateKnownHosts(addr, key); err != nil {
-			// 如果更新失败，为了安全起见拒绝连接
 			return fmt.Errorf("failed to update known_hosts for %s: %w", addr, err)
 		}
 		t.cache[addr] = key
@@ -310,17 +305,14 @@ func (t *tofuCallback) updateKnownHosts(addr string, key ssh.PublicKey) error {
 				break
 			}
 		}
-		// 如果不是当前 addr 的记录，原样保留
 		if !isMatch {
 			newLines = append(newLines, line)
 		}
 	}
 
-	// 追加新记录
 	newKeyLine := fmt.Sprintf("%s %s %s", addr, key.Type(), base64.StdEncoding.EncodeToString(key.Marshal()))
 	newLines = append(newLines, newKeyLine)
 
-	// 写回文件
 	content := strings.Join(newLines, "\n")
 	return os.WriteFile(t.knownHostsPath, []byte(content), 0600)
 }
@@ -365,9 +357,9 @@ func (v *VPS) getClient(config *ssh.ClientConfig, connectTimeout time.Duration) 
 	defer v.clientMu.Unlock()
 
 	if v.client != nil {
-		sess, err := v.client.NewSession()
+		// 优化：不再创建 NewSession 检测，直接发送 keepalive 请求测试连接活性
+		_, _, err := v.client.SendRequest("keepalive@openssh.com", true, nil)
 		if err == nil {
-			sess.Close()
 			return v.client, nil
 		}
 		v.client.Close()
@@ -430,7 +422,6 @@ func runWithTimeout(ctx context.Context, session *ssh.Session, cmd string, timeo
 		return strings.TrimSpace(buf.String()), runErr
 	case <-time.After(timeout):
 		session.Close()
-		// 防止死锁：给底层 goroutine 1秒钟的退出时间
 		select {
 		case <-done:
 			<-copyDone
@@ -462,7 +453,12 @@ func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, conn
 		client, derr := vps.getClient(sshConfig, connectTimeout)
 		if derr != nil {
 			err = derr
-			time.Sleep(time.Second)
+			// 优化：使用 select 等待，避免强行阻塞 1 秒导致无法迅速响应 Ctrl+C
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
 			continue
 		}
 		session, serr := client.NewSession()
@@ -474,28 +470,29 @@ func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, conn
 				vps.client = nil
 			}
 			vps.clientMu.Unlock()
-			time.Sleep(time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
 			continue
 		}
-		// 传入 ctx，使得 Ctrl+C 能立即中断阻塞的命令
 		output, err = runWithTimeout(ctx, session, remoteCmd, cmdTimeout)
 		session.Close()
 		if err == nil {
 			break
 		}
-		fmt.Fprintf(os.Stderr, "  [%s] attempt %d: %v\n", vps.Name, attempt+1, err)
 	}
 
 	if err != nil {
 		if ctx.Err() != nil {
-			return // 上下文取消，不标记失败
+			return
 		}
 		vps.Online = false
 		vps.failCount++
 		if vps.failCount >= 3 {
 			vps.Dead = true
 		}
-		fmt.Fprintf(os.Stderr, "  [%s] failed: %v\n", vps.Name, err)
 		return
 	}
 
@@ -589,7 +586,6 @@ func calcCPU(vps *VPS, stat string) string {
 	return fmt.Sprintf("%d%%", int(usage+0.5))
 }
 
-// calcMem 增加了老内核兜底逻辑
 func calcMem(info string) string {
 	var total, available, memFree, cached uint64
 	hasAvailable := false
@@ -614,7 +610,6 @@ func calcMem(info string) string {
 	if total == 0 {
 		return "0%"
 	}
-	// 如果内核不支持 MemAvailable，则使用 MemFree + Cached 兜底
 	if !hasAvailable {
 		available = memFree + cached
 	}
@@ -658,6 +653,7 @@ func parseNetDev(output string) (rx, tx uint64) {
 		}
 		parts := strings.SplitN(line, ":", 2)
 		iface := strings.TrimSpace(parts[0])
+		// 本地二次过滤兜底
 		if iface == "lo" ||
 			strings.HasPrefix(iface, "docker") ||
 			strings.HasPrefix(iface, "veth") ||
@@ -703,64 +699,75 @@ func formatBytes(b uint64) string {
 	}
 }
 
-// ==================== 渲染 ====================
+// ==================== UI 渲染 ====================
 
-const (
-	altScreenOn  = "\033[?1049h"
-	altScreenOff = "\033[?1049l"
-	cursorHome   = "\033[H"
-	clearToEnd   = "\033[J"
-)
-
-func enterAltScreen() {
-	os.Stdout.WriteString(altScreenOn)
-}
-
-func exitAltScreen() {
-	os.Stdout.WriteString(altScreenOff)
-}
-
-func renderTable(results []VPS) {
-	var buf bytes.Buffer
-	buf.WriteString(cursorHome)
-	buf.WriteString(clearToEnd)
-
-	t := table.NewWriter()
-	t.SetOutputMirror(&buf)
-	t.SetStyle(table.StyleRounded)
-	t.Style().Options.DrawBorder = true
-	t.Style().Options.SeparateColumns = true
-	t.Style().Options.SeparateRows = false
-	t.Style().Title.Align = text.AlignCenter
-
-	t.SetTitle("VPS Monitor")
-	t.AppendHeader(table.Row{"HOST", "CPU", "MEM", "DSK", "UP", "RX/s", "TX/s", "RX Tot", "TX Tot"})
-
-	t.SetColumnConfigs([]table.ColumnConfig{
-		{Number: 1, Align: text.AlignLeft, AlignHeader: text.AlignLeft},
-		{Number: 2, Align: text.AlignRight, AlignHeader: text.AlignRight},
-		{Number: 3, Align: text.AlignRight, AlignHeader: text.AlignRight},
-		{Number: 4, Align: text.AlignRight, AlignHeader: text.AlignRight},
-		{Number: 5, Align: text.AlignLeft, AlignHeader: text.AlignLeft},
-		{Number: 6, Align: text.AlignRight, AlignHeader: text.AlignRight},
-		{Number: 7, Align: text.AlignRight, AlignHeader: text.AlignRight},
-		{Number: 8, Align: text.AlignRight, AlignHeader: text.AlignRight},
-		{Number: 9, Align: text.AlignRight, AlignHeader: text.AlignRight},
-	})
-
-	for i := range results {
-		v := &results[i]
-		if v.Dead {
-			t.AppendRow(table.Row{v.Name, "DEAD", "", "", "", "", "", "", ""})
-		} else if !v.Online {
-			t.AppendRow(table.Row{v.Name, "ERR", "", "", "", "", "", "", ""})
+func updateTable(table *tview.Table, vpsList []VPS) {
+	table.Clear()
+	headers := []string{"HOST", "CPU", "MEM", "DSK", "UP", "RX/s", "TX/s", "RX Tot", "TX Tot"}
+	for i, h := range headers {
+		cell := tview.NewTableCell(h).
+			SetSelectable(false).
+			SetTextColor(tcell.ColorYellow)
+		if i == 0 || i == 4 {
+			cell.SetAlign(tview.AlignLeft)
 		} else {
-			t.AppendRow(table.Row{v.Name, v.CPU, v.Mem, v.Disk, v.Uptime, v.RXSpeed, v.TXSpeed, v.RXTotal, v.TXTotal})
+			cell.SetAlign(tview.AlignRight)
 		}
+		table.SetCell(0, i, cell)
 	}
 
-	t.Render()
-	os.Stdout.Write(buf.Bytes())
+	for i, v := range vpsList {
+		row := i + 1
+		var color tcell.Color = tcell.ColorWhite
+		if v.Dead {
+			color = tcell.ColorRed
+		} else if !v.Online {
+			color = tcell.ColorYellow
+		}
+
+		nameCell := tview.NewTableCell(v.Name).SetTextColor(color)
+
+		var cpuCell, memCell, dskCell, upCell, rxCell, txCell, rxTotCell, txTotCell *tview.TableCell
+
+		if v.Dead {
+			cpuCell = tview.NewTableCell("DEAD").SetTextColor(color)
+			memCell = tview.NewTableCell("").SetTextColor(color)
+			dskCell = tview.NewTableCell("").SetTextColor(color)
+			upCell = tview.NewTableCell("").SetTextColor(color)
+			rxCell = tview.NewTableCell("").SetTextColor(color)
+			txCell = tview.NewTableCell("").SetTextColor(color)
+			rxTotCell = tview.NewTableCell("").SetTextColor(color)
+			txTotCell = tview.NewTableCell("").SetTextColor(color)
+		} else if !v.Online {
+			cpuCell = tview.NewTableCell("ERR").SetTextColor(color)
+			memCell = tview.NewTableCell("").SetTextColor(color)
+			dskCell = tview.NewTableCell("").SetTextColor(color)
+			upCell = tview.NewTableCell("").SetTextColor(color)
+			rxCell = tview.NewTableCell("").SetTextColor(color)
+			txCell = tview.NewTableCell("").SetTextColor(color)
+			rxTotCell = tview.NewTableCell("").SetTextColor(color)
+			txTotCell = tview.NewTableCell("").SetTextColor(color)
+		} else {
+			cpuCell = tview.NewTableCell(v.CPU).SetTextColor(tcell.ColorGreen).SetAlign(tview.AlignRight)
+			memCell = tview.NewTableCell(v.Mem).SetTextColor(tcell.ColorGreen).SetAlign(tview.AlignRight)
+			dskCell = tview.NewTableCell(v.Disk).SetTextColor(tcell.ColorGreen).SetAlign(tview.AlignRight)
+			upCell = tview.NewTableCell(v.Uptime).SetTextColor(tcell.ColorWhite).SetAlign(tview.AlignLeft)
+			rxCell = tview.NewTableCell(v.RXSpeed).SetTextColor(tcell.ColorLightBlue).SetAlign(tview.AlignRight)
+			txCell = tview.NewTableCell(v.TXSpeed).SetTextColor(tcell.ColorLightGreen).SetAlign(tview.AlignRight)
+			rxTotCell = tview.NewTableCell(v.RXTotal).SetTextColor(tcell.ColorWhite).SetAlign(tview.AlignRight)
+			txTotCell = tview.NewTableCell(v.TXTotal).SetTextColor(tcell.ColorWhite).SetAlign(tview.AlignRight)
+		}
+
+		table.SetCell(row, 0, nameCell)
+		table.SetCell(row, 1, cpuCell)
+		table.SetCell(row, 2, memCell)
+		table.SetCell(row, 3, dskCell)
+		table.SetCell(row, 4, upCell)
+		table.SetCell(row, 5, rxCell)
+		table.SetCell(row, 6, txCell)
+		table.SetCell(row, 7, rxTotCell)
+		table.SetCell(row, 8, txTotCell)
+	}
 }
 
 // ==================== 主流程 ====================
@@ -829,46 +836,78 @@ func main() {
 	cmdTimeout := time.Duration(cfg.CommandTimeout) * time.Second
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	app := tview.NewApplication()
+	table := tview.NewTable().
+		SetBorders(false).
+		SetSelectable(true, false).
+		SetFixed(1, 0)
+	table.SetTitle(fmt.Sprintf(" VPS Monitor (Refresh: %ds) - Press 'q' or Ctrl+C to quit ", cfg.RefreshInterval)).
+		SetTitleAlign(tview.AlignLeft).
+		SetBorder(true)
+
+	// 捕获 Ctrl+C 信号
 	go func() {
 		<-sigCh
 		cancel()
+		app.Stop()
 	}()
 
-	enterAltScreen()
-	defer exitAltScreen()
-	defer func() {
-		for i := range vpsList {
-			vpsList[i].closeClient()
+	// 捕获键盘 'q' 或 ESC 退出
+	app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		if event.Key() == tcell.KeyCtrlC || event.Key() == tcell.KeyEsc || event.Rune() == 'q' {
+			cancel()
+			app.Stop()
+			return nil
 		}
-	}()
+		return event
+	})
 
-	fmt.Fprintf(os.Stderr, "Monitoring %d VPS (refresh=%ds, max=%d)...\n",
-		len(vpsList), cfg.RefreshInterval, cfg.MaxRefreshCount)
-
-	collectAll(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
-	renderTable(vpsList)
-
-	ticker := time.NewTicker(time.Duration(cfg.RefreshInterval) * time.Second)
-	defer ticker.Stop()
-
-	maxRefresh := cfg.MaxRefreshCount
-	count := 1
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		if maxRefresh > 0 && count >= maxRefresh {
-			break
-		}
-		if count%10 == 0 {
-			reprobeDead(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
-		}
+	// 启动后台采集与刷新逻辑
+	go func() {
 		collectAll(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
-		renderTable(vpsList)
-		count++
+		app.QueueUpdateDraw(func() {
+			updateTable(table, vpsList)
+		})
+
+		ticker := time.NewTicker(time.Duration(cfg.RefreshInterval) * time.Second)
+		defer ticker.Stop()
+
+		count := 1
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			if cfg.MaxRefreshCount > 0 && count >= cfg.MaxRefreshCount {
+				app.QueueUpdateDraw(func() {
+					updateTable(table, vpsList)
+				})
+				app.Stop()
+				return
+			}
+			if count%10 == 0 {
+				reprobeDead(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
+			}
+			collectAll(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
+			app.QueueUpdateDraw(func() {
+				updateTable(table, vpsList)
+			})
+			count++
+		}
+	}()
+
+	if err := app.SetRoot(table, true).Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "UI error: %v\n", err)
+	}
+
+	// 确保清理底层资源
+	for i := range vpsList {
+		vpsList[i].closeClient()
 	}
 }
