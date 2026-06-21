@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 	"gopkg.in/yaml.v3"
 )
 
@@ -37,7 +39,6 @@ type Config struct {
 	ConnectTimeout  int            `yaml:"connect_timeout"`
 	CommandTimeout  int            `yaml:"command_timeout"`
 	RefreshInterval int            `yaml:"refresh_interval"`
-	MaxRefreshCount int            `yaml:"max_refresh_count"`
 	MaxConcurrency  int            `yaml:"max_concurrency"`
 	KnownHostsFile  string         `yaml:"known_hosts_file"`
 	Servers         []ServerConfig `yaml:"servers"`
@@ -58,17 +59,26 @@ type VPS struct {
 	TXTotal string
 	Online  bool
 	Dead    bool
+	LastErr string
 
-	// 内部状态
-	client        *ssh.Client
-	clientMu      sync.Mutex
-	prevCPU       cpuSample
-	prevNet       NetSample
-	failCount     int
-	keepaliveDone chan struct{} // 用于控制 keepalive 协程优雅退出
+	client      *ssh.Client
+	clientMu    sync.Mutex
+	prevCPU     cpuSample
+	prevNet     NetSample
+	failCount   int
+	keyMismatch *HostKeyMismatchError
 
-	// UI 相关
-	cells []*tview.TableCell // 预分配表格行，避免重复分配内存
+	cells []*tview.TableCell
+}
+
+// HostKeyMismatchError 用于携带主机信息，方便生成清理命令
+type HostKeyMismatchError struct {
+	Host string
+	Port int
+}
+
+func (e *HostKeyMismatchError) Error() string {
+	return fmt.Sprintf("host key mismatch for %s (possible MITM)", e.Host)
 }
 
 type cpuSample struct {
@@ -83,14 +93,59 @@ type NetSample struct {
 	Time    time.Time
 }
 
-// 远端采集命令优化
+// vpView 用于安全地将数据传递给 UI 线程，避免数据竞争
+type vpView struct {
+	Name, CPU, Mem, Disk, Uptime, RXSpeed, TXSpeed, RXTotal, TXTotal string
+	Online, Dead                                                     bool
+}
+
 const remoteCmd = `echo "=S="; head -n 1 /proc/stat; ` +
-	`echo "=M="; grep -E "^(MemTotal|MemAvailable|MemFree|Cached|Buffers):" /proc/meminfo; ` +
-	`echo "=D="; df -P / 2>/dev/null | tail -n 1 | awk '{print $5}'; ` +
+	`echo "=M="; grep -E "^(MemTotal|MemAvailable):" /proc/meminfo; ` +
+	`echo "=D="; df -P -l / 2>/dev/null | tail -n 1 | awk '{print $5}'; ` +
 	`echo "=U="; head -n 1 /proc/uptime; ` +
-	`echo "=N="; cat /proc/net/dev | grep -vE "lo:|docker|veth|br-"`
+	`echo "=N="; grep -vE "lo:|docker|veth|br-" /proc/net/dev`
+
+// ==================== 工具函数 ====================
+
+func expandPath(p string) string {
+	if strings.HasPrefix(p, "~") {
+		usr, err := user.Current()
+		if err == nil {
+			return filepath.Join(usr.HomeDir, p[1:])
+		}
+	}
+	return p
+}
+
+func normalizeHostport(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if port == "22" {
+		return host
+	}
+	return "[" + host + "]:" + port
+}
+
+func checkFilePerm(path string, errMsg string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("%s %s (please chmod 600)", errMsg, path)
+	}
+	return nil
+}
+
+// ==================== 配置加载 ====================
 
 func loadConfig(path string) (*Config, error) {
+	if err := checkFilePerm(path, "config file is world-readable, refusing to load"); err != nil {
+		return nil, err
+	}
+
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -115,9 +170,6 @@ func loadConfig(path string) (*Config, error) {
 	if cfg.RefreshInterval == 0 {
 		cfg.RefreshInterval = 5
 	}
-	if cfg.MaxRefreshCount == 0 {
-		cfg.MaxRefreshCount = -1
-	}
 	if cfg.MaxConcurrency == 0 {
 		cfg.MaxConcurrency = 20
 	}
@@ -132,15 +184,9 @@ func loadConfig(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-func expandPath(p string) string {
-	if strings.HasPrefix(p, "~") {
-		usr, err := user.Current()
-		if err == nil {
-			return filepath.Join(usr.HomeDir, p[1:])
-		}
-	}
-	return p
-}
+// ==================== SSH 与 TOFU 校验 ====================
+
+var knownHostsWriteMu sync.Mutex
 
 func buildSSHConfig(cfg *Config, server ServerConfig) (*ssh.ClientConfig, error) {
 	keyPath := cfg.SSHKey
@@ -152,141 +198,77 @@ func buildSSHConfig(cfg *Config, server ServerConfig) (*ssh.ClientConfig, error)
 		userName = server.SSHUser
 	}
 
+	if err := checkFilePerm(keyPath, "private key is world-readable, refusing to load"); err != nil {
+		return nil, err
+	}
+
 	key, err := os.ReadFile(keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("read SSH key %s: %w", keyPath, err)
 	}
 	signer, err := ssh.ParsePrivateKey(key)
 	if err != nil {
-		return nil, fmt.Errorf("parse SSH key %s: %w", keyPath, err)
+		return nil, fmt.Errorf("parse SSH key %s: %w (if your key has a passphrase, please use ssh-agent)", keyPath, err)
 	}
 
-	cb := newTOFUCallback(cfg.KnownHostsFile)
+	cb, err := knownhosts.New(cfg.KnownHostsFile)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("load known_hosts: %w", err)
+	}
+
+	hostKeyCallback := func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		if cb != nil {
+			err := cb(hostname, remote, key)
+			if err == nil {
+				return nil
+			}
+			var kErr *knownhosts.KeyError
+			if errors.As(err, &kErr) && len(kErr.Want) > 0 {
+				// 捕获 mismatch 并提取端口
+				host, portStr, _ := net.SplitHostPort(hostname)
+				port, _ := strconv.Atoi(portStr)
+				if port == 0 {
+					port = 22
+				}
+				return &HostKeyMismatchError{Host: host, Port: port}
+			}
+		}
+
+		// TOFU: 未知主机，静默追加
+		knownHostsWriteMu.Lock()
+		defer knownHostsWriteMu.Unlock()
+
+		normalized := normalizeHostport(hostname)
+		line := fmt.Sprintf("%s %s %s\n", normalized, key.Type(), base64.StdEncoding.EncodeToString(key.Marshal()))
+		f, ferr := os.OpenFile(cfg.KnownHostsFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if ferr != nil {
+			return fmt.Errorf("failed to open known_hosts: %w", ferr)
+		}
+		defer f.Close()
+		if _, werr := f.WriteString(line); werr != nil {
+			return fmt.Errorf("failed to write to known_hosts: %w", werr)
+		}
+		return nil
+	}
 
 	return &ssh.ClientConfig{
 		User:            userName,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback: cb.callback,
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         time.Duration(cfg.ConnectTimeout) * time.Second,
-		ClientVersion:   "SSH-2.0-OpenSSH_9.6",
 	}, nil
-}
-
-// ==================== TOFU HostKey Callback ====================
-
-type tofuCallback struct {
-	knownHostsPath string
-	mu             sync.Mutex
-	cache          map[string]ssh.PublicKey
-}
-
-func newTOFUCallback(knownHostsPath string) *tofuCallback {
-	return &tofuCallback{
-		knownHostsPath: knownHostsPath,
-		cache:          make(map[string]ssh.PublicKey),
-	}
-}
-
-func (t *tofuCallback) callback(hostname string, remote net.Addr, key ssh.PublicKey) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	addr := hostname
-	if host, _, err := net.SplitHostPort(hostname); err == nil {
-		addr = host
-	}
-
-	if pinned, ok := t.cache[addr]; ok {
-		if !bytes.Equal(pinned.Marshal(), key.Marshal()) {
-			return fmt.Errorf("CRITICAL: host key changed in memory for %s! Possible MITM attack. Refusing connection.", addr)
-		}
-		return nil
-	}
-
-	existingKey, err := t.loadFromKnownHosts(addr)
-	if err != nil {
-		return err
-	}
-
-	if existingKey != nil {
-		if bytes.Equal(existingKey.Marshal(), key.Marshal()) {
-			t.cache[addr] = key
-			return nil
-		}
-		return fmt.Errorf("CRITICAL: host key mismatch for %s! Possible MITM attack. Refusing connection. (Run 'ssh-keygen -R %s' to clear old key)", addr, addr)
-	}
-
-	fmt.Fprintf(os.Stderr, "  [info] first connection to %s. Adding to known_hosts.\n", addr)
-	if err := t.appendToKnownHosts(addr, key); err != nil {
-		fmt.Fprintf(os.Stderr, "  [warn] failed to persist host key for %s: %v\n", addr, err)
-	}
-	t.cache[addr] = key
-	return nil
-}
-
-func (t *tofuCallback) loadFromKnownHosts(addr string) (ssh.PublicKey, error) {
-	if t.knownHostsPath == "" {
-		return nil, nil
-	}
-	data, err := os.ReadFile(t.knownHostsPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
-			continue
-		}
-		hosts := strings.Split(fields[0], ",")
-		matched := false
-		for _, h := range hosts {
-			if strings.TrimSpace(h) == addr {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			continue
-		}
-		parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
-		if err != nil {
-			continue
-		}
-		return parsed, nil
-	}
-	return nil, nil
-}
-
-func (t *tofuCallback) appendToKnownHosts(addr string, key ssh.PublicKey) error {
-	if t.knownHostsPath == "" {
-		return nil
-	}
-	line := fmt.Sprintf("%s %s %s\n", addr, key.Type(), base64.StdEncoding.EncodeToString(key.Marshal()))
-	f, err := os.OpenFile(t.knownHostsPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.WriteString(line)
-	return err
 }
 
 // ==================== SSH 连接管理 ====================
 
-func dialWithTimeout(addr string, config *ssh.ClientConfig, timeout time.Duration) (*ssh.Client, error) {
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+func dialWithTimeout(ctx context.Context, addr string, config *ssh.ClientConfig, timeout time.Duration) (*ssh.Client, error) {
+	// 使用 DialContext，支持通过 ctx 中断拨号
+	dialer := &net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 
-	// 【修复】开启系统级 TCP KeepAlive，防止底层网络假死
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		tcpConn.SetKeepAlive(true)
 		tcpConn.SetKeepAlivePeriod(30 * time.Second)
@@ -306,119 +288,60 @@ func dialWithTimeout(addr string, config *ssh.ClientConfig, timeout time.Duratio
 	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
-func (v *VPS) getClient(config *ssh.ClientConfig, connectTimeout time.Duration) (*ssh.Client, error) {
+func (v *VPS) getClient(ctx context.Context, config *ssh.ClientConfig, connectTimeout time.Duration) (*ssh.Client, error) {
 	v.clientMu.Lock()
 	defer v.clientMu.Unlock()
 
 	if v.client != nil {
-		// 【修复】防止 TCP 假死导致 SendRequest 长时间阻塞，加入 2 秒超时检测
-		okCh := make(chan bool, 1)
-		go func() {
-			_, _, err := v.client.SendRequest("keepalive@openssh.com", true, nil)
-			okCh <- (err == nil)
-		}()
-
-		select {
-		case ok := <-okCh:
-			if ok {
-				return v.client, nil
-			}
-		case <-time.After(2 * time.Second):
-			// 2秒内未响应，判定为死链
-		}
-
-		// 连接异常，清理旧的协程和连接
-		if v.keepaliveDone != nil {
-			close(v.keepaliveDone)
-			v.keepaliveDone = nil
-		}
-		v.client.Close()
-		v.client = nil
+		return v.client, nil
 	}
 
 	addr := net.JoinHostPort(v.Host, strconv.Itoa(v.Port))
-	client, err := dialWithTimeout(addr, config, connectTimeout)
+	client, err := dialWithTimeout(ctx, addr, config, connectTimeout)
 	if err != nil {
 		return nil, err
 	}
-
-	v.keepaliveDone = make(chan struct{})
-	go v.keepalive(client, v.keepaliveDone)
 	v.client = client
 	return client, nil
-}
-
-func (v *VPS) keepalive(client *ssh.Client, done <-chan struct{}) {
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-done:
-			return
-		case <-ticker.C:
-			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-			if err != nil {
-				return
-			}
-		}
-	}
 }
 
 func (v *VPS) closeClient() {
 	v.clientMu.Lock()
 	defer v.clientMu.Unlock()
-
-	if v.keepaliveDone != nil {
-		close(v.keepaliveDone)
-		v.keepaliveDone = nil
-	}
-
 	if v.client != nil {
 		v.client.Close()
 		v.client = nil
 	}
 }
 
-// runWithTimeout 带超时和上下文中断的命令执行
 func runWithTimeout(ctx context.Context, session *ssh.Session, cmd string, timeout time.Duration) (string, error) {
-	pr, pw := io.Pipe()
-	session.Stdout = pw
-	session.Stderr = io.Discard // 丢弃 stderr，防止管道阻塞
+	var stdout bytes.Buffer
+	session.Stdout = &stdout
+	session.Stderr = io.Discard
 
-	done := make(chan struct{})
-	var runErr error
+	done := make(chan error, 1)
 	go func() {
-		runErr = session.Run(cmd)
-		pw.Close()
-		close(done)
-	}()
-
-	var buf bytes.Buffer
-	copyDone := make(chan struct{})
-	go func() {
-		io.Copy(&buf, pr)
-		close(copyDone)
+		done <- session.Run(cmd)
 	}()
 
 	select {
-	case <-done:
-		<-copyDone
-		return strings.TrimSpace(buf.String()), runErr
+	case err := <-done:
+		session.Close()
+		if err != nil {
+			var exitErr *ssh.ExitError
+			if errors.As(err, &exitErr) && stdout.Len() > 0 {
+				return strings.TrimSpace(stdout.String()), nil
+			}
+			return strings.TrimSpace(stdout.String()), err
+		}
+		return strings.TrimSpace(stdout.String()), nil
 	case <-time.After(timeout):
 		session.Close()
-		select {
-		case <-done:
-			<-copyDone
-		case <-time.After(1 * time.Second):
-		}
+		<-done
 		return "", fmt.Errorf("command timed out after %v", timeout)
 	case <-ctx.Done():
 		session.Close()
-		select {
-		case <-done:
-			<-copyDone
-		case <-time.After(1 * time.Second):
-		}
+		<-done
 		return "", ctx.Err()
 	}
 }
@@ -426,57 +349,43 @@ func runWithTimeout(ctx context.Context, session *ssh.Session, cmd string, timeo
 // ==================== 采集逻辑 ====================
 
 func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout time.Duration) {
-	var output string
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		select {
-		case <-ctx.Done():
-			return
-		default:
+	client, derr := vps.getClient(ctx, sshConfig, connectTimeout)
+	if derr != nil {
+		vps.Online = false
+		var hkErr *HostKeyMismatchError
+		if errors.As(derr, &hkErr) {
+			vps.keyMismatch = hkErr
+			vps.LastErr = hkErr.Error()
+		} else {
+			vps.LastErr = fmt.Sprintf("连接失败: %v", derr)
 		}
-		client, derr := vps.getClient(sshConfig, connectTimeout)
-		if derr != nil {
-			err = derr
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Second):
-			}
-			continue
+		vps.failCount++
+		if vps.failCount >= 3 {
+			vps.Dead = true
 		}
-		session, serr := client.NewSession()
-		if serr != nil {
-			err = serr
-			vps.clientMu.Lock()
-			// 【修复】清理协程泄露
-			if vps.keepaliveDone != nil {
-				close(vps.keepaliveDone)
-				vps.keepaliveDone = nil
-			}
-			if vps.client != nil {
-				vps.client.Close()
-				vps.client = nil
-			}
-			vps.clientMu.Unlock()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Second):
-			}
-			continue
-		}
-		output, err = runWithTimeout(ctx, session, remoteCmd, cmdTimeout)
-		session.Close()
-		if err == nil {
-			break
-		}
+		return
 	}
 
+	session, serr := client.NewSession()
+	if serr != nil {
+		vps.closeClient()
+		vps.Online = false
+		vps.LastErr = fmt.Sprintf("创建会话失败: %v", serr)
+		vps.failCount++
+		if vps.failCount >= 3 {
+			vps.Dead = true
+		}
+		return
+	}
+
+	output, err := runWithTimeout(ctx, session, remoteCmd, cmdTimeout)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
+		vps.closeClient()
 		vps.Online = false
+		vps.LastErr = fmt.Sprintf("命令执行失败: %v", err)
 		vps.failCount++
 		if vps.failCount >= 3 {
 			vps.Dead = true
@@ -486,7 +395,9 @@ func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, conn
 
 	vps.Online = true
 	vps.Dead = false
+	vps.LastErr = ""
 	vps.failCount = 0
+	vps.keyMismatch = nil
 
 	sections := parseSections(output)
 	vps.CPU = calcCPU(vps, sections["S"])
@@ -512,28 +423,28 @@ func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, conn
 }
 
 func parseSections(output string) map[string]string {
-	sections := map[string]string{}
-	keys := []string{"S", "M", "D", "U", "N"}
-	for _, key := range keys {
-		marker := "=" + key + "="
-		start := strings.Index(output, marker)
-		if start == -1 {
+	sections := make(map[string]string)
+	var currentKey string
+	var buf strings.Builder
+
+	for _, line := range strings.Split(output, "\n") {
+		if len(line) == 3 && strings.HasPrefix(line, "=") && strings.HasSuffix(line, "=") {
+			if currentKey != "" {
+				sections[currentKey] = strings.TrimSpace(buf.String())
+			}
+			currentKey = string(line[1])
+			buf.Reset()
 			continue
 		}
-		start += len(marker)
-		end := len(output)
-		for _, k2 := range keys {
-			if k2 == key {
-				continue
+		if currentKey != "" {
+			if buf.Len() > 0 {
+				buf.WriteByte('\n')
 			}
-			m2 := "=" + k2 + "="
-			if pos := strings.Index(output[start:], m2); pos != -1 {
-				if start+pos < end {
-					end = start + pos
-				}
-			}
+			buf.WriteString(line)
 		}
-		sections[key] = strings.TrimSpace(output[start:end])
+	}
+	if currentKey != "" {
+		sections[currentKey] = strings.TrimSpace(buf.String())
 	}
 	return sections
 }
@@ -543,9 +454,6 @@ func parseCPUStat(s string) (idle, total uint64) {
 		if strings.HasPrefix(line, "cpu ") {
 			fields := strings.Fields(line)[1:]
 			for i, f := range fields {
-				if i >= 8 {
-					break
-				}
 				n, _ := strconv.ParseUint(f, 10, 64)
 				total += n
 				if i == 3 || i == 4 {
@@ -575,8 +483,7 @@ func calcCPU(vps *VPS, stat string) string {
 }
 
 func calcMem(info string) string {
-	var total, available, memFree, cached, buffers uint64
-	hasAvailable := false
+	var total, available uint64
 	for _, line := range strings.Split(info, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
@@ -588,20 +495,10 @@ func calcMem(info string) string {
 			total = val
 		case "MemAvailable:":
 			available = val
-			hasAvailable = true
-		case "MemFree:":
-			memFree = val
-		case "Cached:":
-			cached = val
-		case "Buffers:":
-			buffers = val
 		}
 	}
 	if total == 0 {
 		return "0%"
-	}
-	if !hasAvailable {
-		available = memFree + cached + buffers
 	}
 	usage := float64(total-available) / float64(total) * 100
 	return fmt.Sprintf("%d%%", int(usage+0.5))
@@ -661,37 +558,38 @@ func parseNetDev(output string) (rx, tx uint64) {
 }
 
 func formatSpeed(bps float64) string {
-	switch {
-	case bps < 1024:
-		return fmt.Sprintf("%.0f B/s", bps)
-	case bps < 1024*1024:
-		return fmt.Sprintf("%.0f KB/s", bps/1024)
-	case bps < 1024*1024*1024:
-		return fmt.Sprintf("%.0f MB/s", bps/(1024*1024))
-	default:
-		return fmt.Sprintf("%.1f GB/s", bps/(1024*1024*1024))
-	}
+	// 转换为 MB/s 并保留2位小数
+	mbps := bps / (1024 * 1024)
+	return fmt.Sprintf("%.2f MB/s", mbps)
 }
 
 func formatBytes(b uint64) string {
+	// 转换为 GB 并保留2位小数
+	gb := float64(b) / (1024 * 1024 * 1024)
+	return fmt.Sprintf("%.2f GB", gb)
+}
+
+// usageColor 根据百分比字符串返回对应颜色: <50% 绿, 50-90% 黄, >90% 红
+func usageColor(s string) tcell.Color {
+	s = strings.TrimSuffix(s, "%")
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return tcell.ColorWhite
+	}
 	switch {
-	case b < 1024:
-		return fmt.Sprintf("%d B", b)
-	case b < 1024*1024:
-		return fmt.Sprintf("%d KB", b/1024)
-	case b < 1024*1024*1024:
-		return fmt.Sprintf("%d MB", b/(1024*1024))
-	case b < 1024*1024*1024*1024:
-		return fmt.Sprintf("%d GB", b/(1024*1024*1024))
+	case v < 50:
+		return tcell.ColorGreen
+	case v <= 90:
+		return tcell.ColorYellow
 	default:
-		return fmt.Sprintf("%.1f TB", float64(b)/(1024*1024*1024*1024))
+		return tcell.ColorRed
 	}
 }
 
 // ==================== UI 渲染 ====================
 
 func initTable(table *tview.Table, vpsList []VPS) {
-	headers := []string{"HOST", "CPU", "MEM", "DSK", "UP", "RX/s", "TX/s", "RX Tot", "TX Tot"}
+	headers := []string{"HOST", "CPU", "MEM", "DSK", "UPTIME", "DN/s", "UP/s", "DN Tot", "UP Tot"}
 	for i, h := range headers {
 		cell := tview.NewTableCell(h).
 			SetSelectable(false).
@@ -720,72 +618,80 @@ func initTable(table *tview.Table, vpsList []VPS) {
 	}
 }
 
-func updateTable(vpsList []VPS) {
-	for _, v := range vpsList {
-		var color tcell.Color = tcell.ColorWhite
-		if v.Dead {
-			color = tcell.ColorRed
-		} else if !v.Online {
-			color = tcell.ColorYellow
-		}
+// updateVPSRow 独立更新单个 VPS 的 UI 行
+func updateVPSRow(cells []*tview.TableCell, v *vpView) {
+	var color tcell.Color = tcell.ColorWhite
+	if v.Dead {
+		color = tcell.ColorRed
+	} else if !v.Online {
+		color = tcell.ColorYellow
+	}
 
-		v.cells[0].SetText(v.Name).SetTextColor(color)
+	cells[0].SetText(v.Name).SetTextColor(color)
 
-		if v.Dead {
-			v.cells[1].SetText("DEAD").SetTextColor(color)
-			for c := 2; c < 9; c++ {
-				v.cells[c].SetText("").SetTextColor(color)
-			}
-		} else if !v.Online {
-			v.cells[1].SetText("ERR").SetTextColor(color)
-			for c := 2; c < 9; c++ {
-				v.cells[c].SetText("").SetTextColor(color)
-			}
-		} else {
-			v.cells[1].SetText(v.CPU).SetTextColor(tcell.ColorGreen)
-			v.cells[2].SetText(v.Mem).SetTextColor(tcell.ColorGreen)
-			v.cells[3].SetText(v.Disk).SetTextColor(tcell.ColorGreen)
-			v.cells[4].SetText(v.Uptime).SetTextColor(tcell.ColorWhite)
-			v.cells[5].SetText(v.RXSpeed).SetTextColor(tcell.ColorLightBlue)
-			v.cells[6].SetText(v.TXSpeed).SetTextColor(tcell.ColorLightGreen)
-			v.cells[7].SetText(v.RXTotal).SetTextColor(tcell.ColorWhite)
-			v.cells[8].SetText(v.TXTotal).SetTextColor(tcell.ColorWhite)
+	if v.Dead {
+		cells[1].SetText("DEAD").SetTextColor(color)
+		for c := 2; c < 9; c++ {
+			cells[c].SetText("").SetTextColor(color)
 		}
+	} else if !v.Online {
+		cells[1].SetText("ERR").SetTextColor(color)
+		for c := 2; c < 9; c++ {
+			cells[c].SetText("").SetTextColor(color)
+		}
+	} else {
+		cells[1].SetText(v.CPU).SetTextColor(usageColor(v.CPU))
+		cells[2].SetText(v.Mem).SetTextColor(usageColor(v.Mem))
+		cells[3].SetText(v.Disk).SetTextColor(usageColor(v.Disk))
+		cells[4].SetText(v.Uptime).SetTextColor(tcell.ColorWhite)
+		cells[5].SetText(v.RXSpeed).SetTextColor(tcell.ColorLightBlue)
+		cells[6].SetText(v.TXSpeed).SetTextColor(tcell.ColorLightGreen)
+		cells[7].SetText(v.RXTotal).SetTextColor(tcell.ColorWhite)
+		cells[8].SetText(v.TXTotal).SetTextColor(tcell.ColorWhite)
 	}
 }
 
 // ==================== 主流程 ====================
 
-func collectAll(ctx context.Context, vpsList []VPS, sshConfigs []*ssh.ClientConfig, connectTimeout, cmdTimeout time.Duration, maxConcurrency int) {
-	sem := make(chan struct{}, maxConcurrency)
-	var wg sync.WaitGroup
-	for i := range vpsList {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int) {
-			defer func() { <-sem; wg.Done() }()
-			collectVPS(ctx, &vpsList[idx], sshConfigs[idx], connectTimeout, cmdTimeout)
-		}(i)
+// doCollect 执行单次采集并推送到 UI
+func doCollect(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout time.Duration, sem chan struct{}, app *tview.Application) {
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return
 	}
-	wg.Wait()
+
+	collectVPS(ctx, vps, sshConfig, connectTimeout, cmdTimeout)
+
+	// 拷贝当前状态，安全地传给 UI 线程
+	view := &vpView{
+		Name: vps.Name, CPU: vps.CPU, Mem: vps.Mem, Disk: vps.Disk, Uptime: vps.Uptime,
+		RXSpeed: vps.RXSpeed, TXSpeed: vps.TXSpeed, RXTotal: vps.RXTotal, TXTotal: vps.TXTotal,
+		Online: vps.Online, Dead: vps.Dead,
+	}
+
+	app.QueueUpdateDraw(func() {
+		updateVPSRow(vps.cells, view)
+	})
 }
 
-func reprobeDead(ctx context.Context, vpsList []VPS, sshConfigs []*ssh.ClientConfig, connectTimeout, cmdTimeout time.Duration, maxConcurrency int) {
-	sem := make(chan struct{}, maxConcurrency)
-	var wg sync.WaitGroup
-	for i := range vpsList {
-		if !vpsList[i].Dead {
-			continue
+// collectLoop 每个 VPS 独立的异步循环
+func collectLoop(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout, refreshInterval time.Duration, sem chan struct{}, app *tview.Application) {
+	// 首次立即执行
+	doCollect(ctx, vps, sshConfig, connectTimeout, cmdTimeout, sem, app)
+
+	ticker := time.NewTicker(refreshInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			doCollect(ctx, vps, sshConfig, connectTimeout, cmdTimeout, sem, app)
 		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int) {
-			defer func() { <-sem; wg.Done() }()
-			vpsList[idx].failCount = 0
-			collectVPS(ctx, &vpsList[idx], sshConfigs[idx], connectTimeout, cmdTimeout)
-		}(i)
 	}
-	wg.Wait()
 }
 
 func main() {
@@ -818,6 +724,7 @@ func main() {
 
 	connectTimeout := time.Duration(cfg.ConnectTimeout) * time.Second
 	cmdTimeout := time.Duration(cfg.CommandTimeout) * time.Second
+	refreshInterval := time.Duration(cfg.RefreshInterval) * time.Second
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -834,17 +741,14 @@ func main() {
 		SetTitleAlign(tview.AlignLeft).
 		SetBorder(true)
 
-	// 【修复死锁】直接同步初始化表格，不要使用 QueueUpdateDraw，否则在 Run() 前会死锁
 	initTable(table, vpsList)
 
-	// 捕获 Ctrl+C 信号
 	go func() {
 		<-sigCh
 		cancel()
 		app.Stop()
 	}()
 
-	// 捕获键盘 'q' 或 ESC 退出
 	app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
 		if event.Key() == tcell.KeyCtrlC || event.Key() == tcell.KeyEsc || event.Rune() == 'q' {
 			cancel()
@@ -854,51 +758,50 @@ func main() {
 		return event
 	})
 
-	// 启动后台采集与刷新逻辑
-	go func() {
-		// 【修复死锁】安全更新 UI 的包装函数，退出阶段不再调用 QueueUpdateDraw
-		drawIfNotDone := func() {
-			select {
-			case <-ctx.Done():
-			default:
-				app.QueueUpdateDraw(func() {
-					updateTable(vpsList)
-				})
-			}
-		}
+	// 全局并发信号量，防止 VPS 数量过多时同时发起海量连接
+	sem := make(chan struct{}, cfg.MaxConcurrency)
 
-		collectAll(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
-		drawIfNotDone()
-
-		ticker := time.NewTicker(time.Duration(cfg.RefreshInterval) * time.Second)
-		defer ticker.Stop()
-
-		count := 1
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			if cfg.MaxRefreshCount > 0 && count >= cfg.MaxRefreshCount {
-				drawIfNotDone()
-				app.Stop()
-				return
-			}
-			if count%10 == 0 {
-				reprobeDead(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
-			}
-			collectAll(ctx, vpsList, sshConfigs, connectTimeout, cmdTimeout, cfg.MaxConcurrency)
-			drawIfNotDone()
-			count++
-		}
-	}()
+	// 为每个 VPS 启动独立的采集 goroutine
+	for i := range vpsList {
+		go collectLoop(ctx, &vpsList[i], sshConfigs[i], connectTimeout, cmdTimeout, refreshInterval, sem, app)
+	}
 
 	if err := app.SetRoot(table, true).Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "UI error: %v\n", err)
 	}
 
-	// 确保清理底层资源
+	// 退出报告与 Host Key 清理命令生成
+	var failed []string
+	var mismatchVPs []*VPS
+	for i := range vpsList {
+		v := &vpsList[i]
+		if !v.Online || v.Dead {
+			failed = append(failed, fmt.Sprintf("%s: %s", v.Name, v.LastErr))
+		}
+		if v.keyMismatch != nil {
+			mismatchVPs = append(mismatchVPs, v)
+		}
+	}
+
+	if len(failed) > 0 {
+		fmt.Println("\n=== 退出报告 ===")
+		for _, msg := range failed {
+			fmt.Println(msg)
+		}
+	}
+
+	if len(mismatchVPs) > 0 {
+		fmt.Println("\n=== Host Key Mismatch 清理命令 ===")
+		fmt.Println("以下服务器指纹变更，请确认安全后执行：")
+		for _, v := range mismatchVPs {
+			target := v.Host
+			if v.Port != 22 {
+				target = fmt.Sprintf("[%s]:%d", v.Host, v.Port)
+			}
+			fmt.Printf("  ssh-keygen -R '%s'\n", target)
+		}
+	}
+
 	for i := range vpsList {
 		vpsList[i].closeClient()
 	}
