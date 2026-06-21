@@ -643,21 +643,64 @@ func formatBytes(b uint64) string {
 func usageColor(pct float64) tcell.Color {
 	switch {
 	case pct < 50:
-		return tcell.ColorGreen
+		return theme.UsageLow
 	case pct <= 90:
-		return tcell.ColorYellow
+		return theme.UsageMid
 	default:
-		return tcell.ColorRed
+		return theme.UsageHigh
 	}
 }
 
 // ==================== UI 渲染 ====================
 
-const (
-	hlHeaderBg = tcell.Color254
-	hlHeaderFg = tcell.ColorBlack
-	hlCellBg   = tcell.Color252
-)
+// 主题色板：全部使用显式颜色，不依赖终端默认色
+var theme = struct {
+	// 基础背景
+	Bg       tcell.Color // 主背景
+	BgAlt    tcell.Color // 交替行/排序列背景
+	BgHeader tcell.Color // 表头背景
+	FgHeader tcell.Color // 表头文字
+	FgNormal tcell.Color // 普通文字
+	FgDim    tcell.Color // 次要文字
+
+	// 状态色
+	Online  tcell.Color // 在线主机名
+	Offline tcell.Color // 离线主机名
+	Dead    tcell.Color // 宕机
+	Error   tcell.Color // 错误
+
+	// 用量色（低/中/高）
+	UsageLow  tcell.Color
+	UsageMid  tcell.Color
+	UsageHigh tcell.Color
+
+	// 网络色
+	RxSpeed tcell.Color
+	TxSpeed tcell.Color
+	RxTotal tcell.Color
+	TxTotal tcell.Color
+}{
+	Bg:       tcell.ColorBlack,
+	BgAlt:    tcell.NewRGBColor(30, 30, 30),
+	BgHeader: tcell.NewRGBColor(0, 80, 160),
+	FgHeader: tcell.ColorWhite,
+	FgNormal: tcell.ColorWhite,
+	FgDim:    tcell.NewRGBColor(160, 160, 160),
+
+	Online:  tcell.NewRGBColor(0, 200, 100),
+	Offline: tcell.NewRGBColor(255, 180, 0),
+	Dead:    tcell.NewRGBColor(255, 60, 60),
+	Error:   tcell.NewRGBColor(255, 140, 0),
+
+	UsageLow:  tcell.NewRGBColor(0, 220, 100),
+	UsageMid:  tcell.NewRGBColor(255, 180, 0),
+	UsageHigh: tcell.NewRGBColor(255, 60, 60),
+
+	RxSpeed: tcell.NewRGBColor(80, 200, 255),
+	TxSpeed: tcell.NewRGBColor(0, 230, 160),
+	RxTotal: tcell.NewRGBColor(180, 220, 255),
+	TxTotal: tcell.NewRGBColor(140, 240, 200),
+}
 
 type Monitor struct {
 	table       *tview.Table
@@ -677,13 +720,13 @@ func (m *Monitor) updateHeaders() {
 				arrow = "↑"
 			}
 			cell.SetText(fmt.Sprintf("%s(%d) %s", h, i+1, arrow)).
-				SetTextColor(hlHeaderFg).
-				SetBackgroundColor(hlHeaderBg).
+				SetTextColor(theme.FgHeader).
+				SetBackgroundColor(theme.BgHeader).
 				SetAttributes(tcell.AttrBold)
 		} else {
 			cell.SetText(fmt.Sprintf("%s(%d)", h, i+1)).
-				SetTextColor(tcell.ColorYellow).
-				SetBackgroundColor(tcell.ColorDefault).
+				SetTextColor(theme.FgHeader).
+				SetBackgroundColor(theme.Bg).
 				SetAttributes(tcell.AttrNone)
 		}
 	}
@@ -752,42 +795,42 @@ func (m *Monitor) renderTable(vpsList []VPS) {
 
 		for c := 0; c < 9; c++ {
 			if c == m.sortColumn {
-				cells[c].SetBackgroundColor(hlCellBg)
+				cells[c].SetBackgroundColor(theme.BgAlt)
 			} else {
-				cells[c].SetBackgroundColor(tcell.ColorDefault)
+				cells[c].SetBackgroundColor(theme.Bg)
 			}
 		}
 
 		v.mu.Lock()
 
-		var color tcell.Color = tcell.ColorWhite
+		var color tcell.Color = theme.Online
 		if v.Dead {
-			color = tcell.ColorRed
+			color = theme.Dead
 		} else if !v.Online {
-			color = tcell.ColorYellow
+			color = theme.Offline
 		}
 
-		cells[0].SetText(v.Name).SetTextColor(color)
+		cells[0].SetText(v.Name).SetTextColor(color).SetAttributes(tcell.AttrBold)
 
 		if v.Dead {
-			cells[1].SetText("DEAD").SetTextColor(color)
+			cells[1].SetText("DEAD").SetTextColor(color).SetAttributes(tcell.AttrBold)
 			for c := 2; c < 9; c++ {
 				cells[c].SetText("").SetTextColor(color)
 			}
 		} else if !v.Online {
-			cells[1].SetText("ERR").SetTextColor(color)
+			cells[1].SetText("ERR").SetTextColor(color).SetAttributes(tcell.AttrBold)
 			for c := 2; c < 9; c++ {
 				cells[c].SetText("").SetTextColor(color)
 			}
 		} else {
-			cells[1].SetText(v.CPU).SetTextColor(usageColor(v.CPUPct))
-			cells[2].SetText(v.Mem).SetTextColor(usageColor(v.MemPct))
-			cells[3].SetText(v.Disk).SetTextColor(usageColor(v.DiskPct))
-			cells[4].SetText(v.Uptime).SetTextColor(tcell.ColorWhite)
-			cells[5].SetText(v.RXSpeed).SetTextColor(tcell.ColorLightBlue)
-			cells[6].SetText(v.TXSpeed).SetTextColor(tcell.ColorLightGreen)
-			cells[7].SetText(v.RXTotal).SetTextColor(tcell.ColorWhite)
-			cells[8].SetText(v.TXTotal).SetTextColor(tcell.ColorWhite)
+			cells[1].SetText(v.CPU).SetTextColor(usageColor(v.CPUPct)).SetAttributes(tcell.AttrBold)
+			cells[2].SetText(v.Mem).SetTextColor(usageColor(v.MemPct)).SetAttributes(tcell.AttrBold)
+			cells[3].SetText(v.Disk).SetTextColor(usageColor(v.DiskPct)).SetAttributes(tcell.AttrBold)
+			cells[4].SetText(v.Uptime).SetTextColor(theme.FgNormal).SetAttributes(tcell.AttrBold)
+			cells[5].SetText(v.RXSpeed).SetTextColor(theme.RxSpeed).SetAttributes(tcell.AttrBold)
+			cells[6].SetText(v.TXSpeed).SetTextColor(theme.TxSpeed).SetAttributes(tcell.AttrBold)
+			cells[7].SetText(v.RXTotal).SetTextColor(theme.RxTotal).SetAttributes(tcell.AttrBold)
+			cells[8].SetText(v.TXTotal).SetTextColor(theme.TxTotal).SetAttributes(tcell.AttrBold)
 		}
 
 		v.mu.Unlock()
@@ -799,7 +842,8 @@ func (m *Monitor) initTable(vpsList []VPS) {
 	for i := 0; i < 9; i++ {
 		cell := tview.NewTableCell("").
 			SetSelectable(false).
-			SetTextColor(tcell.ColorYellow).
+			SetTextColor(theme.FgHeader).
+			SetBackgroundColor(theme.Bg).
 			SetAlign(tview.AlignCenter)
 		m.headerCells[i] = cell
 		m.table.SetCell(0, i, cell)
@@ -810,7 +854,8 @@ func (m *Monitor) initTable(vpsList []VPS) {
 	for i := range vpsList {
 		m.tableCells[i] = make([]*tview.TableCell, 9)
 		for c := 0; c < 9; c++ {
-			cell := tview.NewTableCell("")
+			cell := tview.NewTableCell("").
+				SetBackgroundColor(theme.Bg)
 			if c == 4 {
 				cell.SetAlign(tview.AlignCenter)
 			} else if c == 0 {
@@ -930,10 +975,12 @@ func main() {
 		SetBorders(false).
 		SetSelectable(true, false).
 		SetFixed(1, 0)
-	table.SetBackgroundColor(tcell.ColorDefault)
+	table.SetBackgroundColor(theme.Bg)
 	table.SetTitle(fmt.Sprintf(" VPS Monitor | Refresh: %ds | Max: %ds | Sort: [1-9] Toggle | [0] Reset | [q/Ctrl+C] Quit ", cfg.RefreshInterval, maxRefreshTime)).
 		SetTitleAlign(tview.AlignLeft).
-		SetBorder(true)
+		SetTitleColor(theme.FgHeader).
+		SetBorder(true).
+		SetBorderColor(theme.BgHeader)
 
 	m := &Monitor{
 		table:      table,
