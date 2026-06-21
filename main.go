@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type Config struct {
 	ConnectTimeout  int            `yaml:"connect_timeout"`
 	CommandTimeout  int            `yaml:"command_timeout"`
 	RefreshInterval int            `yaml:"refresh_interval"`
+	MaxRefreshTime  *int           `yaml:"max_refresh_time"`
 	MaxConcurrency  int            `yaml:"max_concurrency"`
 	KnownHostsFile  string         `yaml:"known_hosts_file"`
 	Servers         []ServerConfig `yaml:"servers"`
@@ -49,37 +51,38 @@ type VPS struct {
 	Host string
 	Port int
 
-	CPU     string
-	Mem     string
-	Disk    string
-	Uptime  string
-	RXSpeed string
-	TXSpeed string
-	RXTotal string
-	TXTotal string
-	Online  bool
-	Dead    bool
-	LastErr string
+	CPU        string
+	Mem        string
+	Disk       string
+	Uptime     string
+	UptimeSecs uint64
+	RXSpeed    string
+	TXSpeed    string
+	RXTotal    string
+	TXTotal    string
+	Online     bool
+	Dead       bool
+	LastErr    string
+
+	CPUPct   float64
+	MemPct   float64
+	DiskPct  float64
+	RXSpeedB float64
+	TXSpeedB float64
+	RXTotalB uint64
+	TXTotalB uint64
 
 	client      *ssh.Client
 	clientMu    sync.Mutex
 	prevCPU     cpuSample
 	prevNet     NetSample
 	failCount   int
-	keyMismatch *HostKeyMismatchError
+	keyMismatch bool
 
-	cells []*tview.TableCell
+	mu sync.Mutex
 }
 
-// HostKeyMismatchError 用于携带主机信息，方便生成清理命令
-type HostKeyMismatchError struct {
-	Host string
-	Port int
-}
-
-func (e *HostKeyMismatchError) Error() string {
-	return fmt.Sprintf("host key mismatch for %s (possible MITM)", e.Host)
-}
+var ErrHostKeyMismatch = errors.New("host key mismatch (possible MITM)")
 
 type cpuSample struct {
 	idle  uint64
@@ -93,17 +96,11 @@ type NetSample struct {
 	Time    time.Time
 }
 
-// vpView 用于安全地将数据传递给 UI 线程，避免数据竞争
-type vpView struct {
-	Name, CPU, Mem, Disk, Uptime, RXSpeed, TXSpeed, RXTotal, TXTotal string
-	Online, Dead                                                     bool
-}
-
-const remoteCmd = `echo "=S="; head -n 1 /proc/stat; ` +
-	`echo "=M="; grep -E "^(MemTotal|MemAvailable):" /proc/meminfo; ` +
-	`echo "=D="; df -P -l / 2>/dev/null | tail -n 1 | awk '{print $5}'; ` +
-	`echo "=U="; head -n 1 /proc/uptime; ` +
-	`echo "=N="; grep -vE "lo:|docker|veth|br-" /proc/net/dev`
+const remoteCmd = `echo "=S="; awk '/^cpu /{print; exit}' /proc/stat; ` +
+	`echo "=M="; awk '/^MemTotal:|^MemAvailable:/{print}' /proc/meminfo; ` +
+	`echo "=D="; df -P -l / 2>/dev/null; ` +
+	`echo "=U="; cat /proc/uptime; ` +
+	`echo "=N="; awk -F'[: ]+' '$2!="lo" && $2 !~ /^(docker|veth|br-)/ {rx+=$3; tx+=$11} END {print rx+0, tx+0}' /proc/net/dev`
 
 // ==================== 工具函数 ====================
 
@@ -170,6 +167,10 @@ func loadConfig(path string) (*Config, error) {
 	if cfg.RefreshInterval == 0 {
 		cfg.RefreshInterval = 5
 	}
+	if cfg.MaxRefreshTime == nil {
+		defaultMaxRefreshTime := 60
+		cfg.MaxRefreshTime = &defaultMaxRefreshTime
+	}
 	if cfg.MaxConcurrency == 0 {
 		cfg.MaxConcurrency = 20
 	}
@@ -186,7 +187,38 @@ func loadConfig(path string) (*Config, error) {
 
 // ==================== SSH 与 TOFU 校验 ====================
 
-var knownHostsWriteMu sync.Mutex
+var (
+	knownHostsWriteMu sync.Mutex
+	signerCacheMu     sync.Mutex
+	signerCache       = make(map[string]ssh.Signer)
+)
+
+func getSigner(keyPath string) (ssh.Signer, error) {
+	signerCacheMu.Lock()
+	signer, ok := signerCache[keyPath]
+	signerCacheMu.Unlock()
+	if ok {
+		return signer, nil
+	}
+
+	if err := checkFilePerm(keyPath, "private key is world-readable, refusing to load"); err != nil {
+		return nil, err
+	}
+
+	key, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("read SSH key %s: %w", keyPath, err)
+	}
+	signer, err = ssh.ParsePrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("parse SSH key %s: %w", keyPath, err)
+	}
+
+	signerCacheMu.Lock()
+	signerCache[keyPath] = signer
+	signerCacheMu.Unlock()
+	return signer, nil
+}
 
 func buildSSHConfig(cfg *Config, server ServerConfig) (*ssh.ClientConfig, error) {
 	keyPath := cfg.SSHKey
@@ -198,17 +230,9 @@ func buildSSHConfig(cfg *Config, server ServerConfig) (*ssh.ClientConfig, error)
 		userName = server.SSHUser
 	}
 
-	if err := checkFilePerm(keyPath, "private key is world-readable, refusing to load"); err != nil {
+	signer, err := getSigner(keyPath)
+	if err != nil {
 		return nil, err
-	}
-
-	key, err := os.ReadFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("read SSH key %s: %w", keyPath, err)
-	}
-	signer, err := ssh.ParsePrivateKey(key)
-	if err != nil {
-		return nil, fmt.Errorf("parse SSH key %s: %w (if your key has a passphrase, please use ssh-agent)", keyPath, err)
 	}
 
 	cb, err := knownhosts.New(cfg.KnownHostsFile)
@@ -224,17 +248,10 @@ func buildSSHConfig(cfg *Config, server ServerConfig) (*ssh.ClientConfig, error)
 			}
 			var kErr *knownhosts.KeyError
 			if errors.As(err, &kErr) && len(kErr.Want) > 0 {
-				// 捕获 mismatch 并提取端口
-				host, portStr, _ := net.SplitHostPort(hostname)
-				port, _ := strconv.Atoi(portStr)
-				if port == 0 {
-					port = 22
-				}
-				return &HostKeyMismatchError{Host: host, Port: port}
+				return ErrHostKeyMismatch
 			}
 		}
 
-		// TOFU: 未知主机，静默追加
 		knownHostsWriteMu.Lock()
 		defer knownHostsWriteMu.Unlock()
 
@@ -262,7 +279,6 @@ func buildSSHConfig(cfg *Config, server ServerConfig) (*ssh.ClientConfig, error)
 // ==================== SSH 连接管理 ====================
 
 func dialWithTimeout(ctx context.Context, addr string, config *ssh.ClientConfig, timeout time.Duration) (*ssh.Client, error) {
-	// 使用 DialContext，支持通过 ctx 中断拨号
 	dialer := &net.Dialer{Timeout: timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -302,7 +318,7 @@ func (v *VPS) getClient(ctx context.Context, config *ssh.ClientConfig, connectTi
 		return nil, err
 	}
 	v.client = client
-	return client, nil
+	return v.client, nil
 }
 
 func (v *VPS) closeClient() {
@@ -348,33 +364,36 @@ func runWithTimeout(ctx context.Context, session *ssh.Session, cmd string, timeo
 
 // ==================== 采集逻辑 ====================
 
-func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout time.Duration) {
+func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout, refreshInterval time.Duration) {
 	client, derr := vps.getClient(ctx, sshConfig, connectTimeout)
 	if derr != nil {
+		vps.mu.Lock()
 		vps.Online = false
-		var hkErr *HostKeyMismatchError
-		if errors.As(derr, &hkErr) {
-			vps.keyMismatch = hkErr
-			vps.LastErr = hkErr.Error()
+		if errors.Is(derr, ErrHostKeyMismatch) {
+			vps.keyMismatch = true
+			vps.LastErr = ErrHostKeyMismatch.Error()
 		} else {
-			vps.LastErr = fmt.Sprintf("连接失败: %v", derr)
+			vps.LastErr = fmt.Sprintf("connect failed: %v", derr)
 		}
 		vps.failCount++
 		if vps.failCount >= 3 {
 			vps.Dead = true
 		}
+		vps.mu.Unlock()
 		return
 	}
 
 	session, serr := client.NewSession()
 	if serr != nil {
 		vps.closeClient()
+		vps.mu.Lock()
 		vps.Online = false
-		vps.LastErr = fmt.Sprintf("创建会话失败: %v", serr)
+		vps.LastErr = fmt.Sprintf("session creation failed: %v", serr)
 		vps.failCount++
 		if vps.failCount >= 3 {
 			vps.Dead = true
 		}
+		vps.mu.Unlock()
 		return
 	}
 
@@ -384,42 +403,77 @@ func collectVPS(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, conn
 			return
 		}
 		vps.closeClient()
+		vps.mu.Lock()
 		vps.Online = false
-		vps.LastErr = fmt.Sprintf("命令执行失败: %v", err)
+		vps.LastErr = fmt.Sprintf("command execution failed: %v", err)
 		vps.failCount++
 		if vps.failCount >= 3 {
 			vps.Dead = true
 		}
+		vps.mu.Unlock()
 		return
 	}
 
+	// Reset stale state after long disconnection
+	now := time.Now()
+	if !vps.prevNet.Time.IsZero() {
+		elapsed := now.Sub(vps.prevNet.Time).Seconds()
+		if elapsed > refreshInterval.Seconds()*2 {
+			vps.prevCPU.valid = false
+			vps.prevNet = NetSample{}
+		}
+	}
+
+	sections := parseSections(output)
+	cpuStr, cpuPct := calcCPU(vps, sections["S"])
+	memStr, memPct := calcMem(sections["M"])
+	diskStr, diskPct := calcDisk(sections["D"])
+	uptimeStr, uptimeSecs := calcUptime(sections["U"])
+
+	rx, tx := parseNetDev(sections["N"])
+
+	rxSpeed := "-"
+	txSpeed := "-"
+	var rxSpeedB, txSpeedB float64
+
+	if !vps.prevNet.Time.IsZero() {
+		elapsed := now.Sub(vps.prevNet.Time).Seconds()
+		if rx < vps.prevNet.RXBytes || tx < vps.prevNet.TXBytes {
+			// Counter reset, skip this round
+		} else if elapsed > 0 {
+			rxSpeedB = float64(rx-vps.prevNet.RXBytes) / elapsed
+			txSpeedB = float64(tx-vps.prevNet.TXBytes) / elapsed
+			rxSpeed = formatSpeed(rxSpeedB)
+			txSpeed = formatSpeed(txSpeedB)
+		}
+	}
+	vps.prevNet = NetSample{RXBytes: rx, TXBytes: tx, Time: now}
+	rxTotal := formatBytes(rx)
+	txTotal := formatBytes(tx)
+
+	vps.mu.Lock()
 	vps.Online = true
 	vps.Dead = false
 	vps.LastErr = ""
 	vps.failCount = 0
-	vps.keyMismatch = nil
-
-	sections := parseSections(output)
-	vps.CPU = calcCPU(vps, sections["S"])
-	vps.Mem = calcMem(sections["M"])
-	vps.Disk = calcDisk(sections["D"])
-	vps.Uptime = calcUptime(sections["U"])
-
-	rx, tx := parseNetDev(sections["N"])
-	now := time.Now()
-	if !vps.prevNet.Time.IsZero() {
-		elapsed := now.Sub(vps.prevNet.Time).Seconds()
-		if elapsed > 0 && rx >= vps.prevNet.RXBytes && tx >= vps.prevNet.TXBytes {
-			vps.RXSpeed = formatSpeed(float64(rx-vps.prevNet.RXBytes) / elapsed)
-			vps.TXSpeed = formatSpeed(float64(tx-vps.prevNet.TXBytes) / elapsed)
-		} else if rx < vps.prevNet.RXBytes || tx < vps.prevNet.TXBytes {
-			vps.RXSpeed = "-"
-			vps.TXSpeed = "-"
-		}
-	}
-	vps.prevNet = NetSample{RXBytes: rx, TXBytes: tx, Time: now}
-	vps.RXTotal = formatBytes(rx)
-	vps.TXTotal = formatBytes(tx)
+	vps.keyMismatch = false
+	vps.CPU = cpuStr
+	vps.CPUPct = cpuPct
+	vps.Mem = memStr
+	vps.MemPct = memPct
+	vps.Disk = diskStr
+	vps.DiskPct = diskPct
+	vps.Uptime = uptimeStr
+	vps.UptimeSecs = uptimeSecs
+	vps.RXSpeed = rxSpeed
+	vps.TXSpeed = txSpeed
+	vps.RXSpeedB = rxSpeedB
+	vps.TXSpeedB = txSpeedB
+	vps.RXTotal = rxTotal
+	vps.TXTotal = txTotal
+	vps.RXTotalB = rx
+	vps.TXTotalB = tx
+	vps.mu.Unlock()
 }
 
 func parseSections(output string) map[string]string {
@@ -466,23 +520,28 @@ func parseCPUStat(s string) (idle, total uint64) {
 	return
 }
 
-func calcCPU(vps *VPS, stat string) string {
+func calcCPU(vps *VPS, stat string) (string, float64) {
 	idle, total := parseCPUStat(stat)
 	if !vps.prevCPU.valid {
 		vps.prevCPU = cpuSample{idle: idle, total: total, valid: true}
-		return "0%"
+		return "0%", 0
+	}
+	// Detect counter reset (VPS restarted)
+	if idle < vps.prevCPU.idle || total < vps.prevCPU.total {
+		vps.prevCPU = cpuSample{idle: idle, total: total, valid: true}
+		return "0%", 0
 	}
 	dIdle := idle - vps.prevCPU.idle
 	dTotal := total - vps.prevCPU.total
 	vps.prevCPU = cpuSample{idle: idle, total: total, valid: true}
 	if dTotal == 0 {
-		return "0%"
+		return "0%", 0
 	}
 	usage := float64(dTotal-dIdle) / float64(dTotal) * 100
-	return fmt.Sprintf("%d%%", int(usage+0.5))
+	return fmt.Sprintf("%d%%", int(usage+0.5)), usage
 }
 
-func calcMem(info string) string {
+func calcMem(info string) (string, float64) {
 	var total, available uint64
 	for _, line := range strings.Split(info, "\n") {
 		fields := strings.Fields(line)
@@ -498,42 +557,56 @@ func calcMem(info string) string {
 		}
 	}
 	if total == 0 {
-		return "0%"
+		return "0%", 0
 	}
 	usage := float64(total-available) / float64(total) * 100
-	return fmt.Sprintf("%d%%", int(usage+0.5))
+	return fmt.Sprintf("%d%%", int(usage+0.5)), usage
 }
 
-func calcDisk(dfOut string) string {
-	line := strings.TrimSpace(dfOut)
-	if line == "" || !strings.HasSuffix(line, "%") {
-		return "0%"
+func calcDisk(dfOut string) (string, float64) {
+	lines := strings.Split(strings.TrimSpace(dfOut), "\n")
+	if len(lines) == 0 {
+		return "0%", 0
 	}
-	return line
+	lastLine := strings.TrimSpace(lines[len(lines)-1])
+	fields := strings.Fields(lastLine)
+	if len(fields) < 5 {
+		return "0%", 0
+	}
+	pctStr := strings.TrimSuffix(fields[4], "%")
+	pct, _ := strconv.ParseFloat(pctStr, 64)
+	return fmt.Sprintf("%d%%", int(pct+0.5)), pct
 }
 
-func calcUptime(uptimeStr string) string {
+func calcUptime(uptimeStr string) (string, uint64) {
 	fields := strings.Fields(uptimeStr)
 	if len(fields) == 0 {
-		return "unknown"
+		return "unknown", 0
 	}
 	secs, err := strconv.ParseFloat(fields[0], 64)
 	if err != nil {
-		return "unknown"
+		return "unknown", 0
 	}
 	days := int(secs) / 86400
 	hours := (int(secs) % 86400) / 3600
-	mins := (int(secs) % 3600) / 60
 	if days > 0 {
-		return fmt.Sprintf("%dd%dh%dm", days, hours, mins)
+		return fmt.Sprintf("%dd", days), uint64(secs)
 	}
 	if hours > 0 {
-		return fmt.Sprintf("%dh%dm", hours, mins)
+		return fmt.Sprintf("%dh", hours), uint64(secs)
 	}
-	return fmt.Sprintf("%dm", mins)
+	mins := (int(secs) % 3600) / 60
+	return fmt.Sprintf("%dm", mins), uint64(secs)
 }
 
 func parseNetDev(output string) (rx, tx uint64) {
+	fields := strings.Fields(strings.TrimSpace(output))
+	if len(fields) == 2 && !strings.Contains(output, ":") {
+		rx, _ = strconv.ParseUint(fields[0], 10, 64)
+		tx, _ = strconv.ParseUint(fields[1], 10, 64)
+		return
+	}
+
 	for _, line := range strings.Split(output, "\n") {
 		if !strings.Contains(line, ":") {
 			continue
@@ -558,28 +631,20 @@ func parseNetDev(output string) (rx, tx uint64) {
 }
 
 func formatSpeed(bps float64) string {
-	// 转换为 MB/s 并保留2位小数
 	mbps := bps / (1024 * 1024)
 	return fmt.Sprintf("%.2f MB/s", mbps)
 }
 
 func formatBytes(b uint64) string {
-	// 转换为 GB 并保留2位小数
 	gb := float64(b) / (1024 * 1024 * 1024)
 	return fmt.Sprintf("%.2f GB", gb)
 }
 
-// usageColor 根据百分比字符串返回对应颜色: <50% 绿, 50-90% 黄, >90% 红
-func usageColor(s string) tcell.Color {
-	s = strings.TrimSuffix(s, "%")
-	v, err := strconv.Atoi(s)
-	if err != nil {
-		return tcell.ColorWhite
-	}
+func usageColor(pct float64) tcell.Color {
 	switch {
-	case v < 50:
+	case pct < 50:
 		return tcell.ColorGreen
-	case v <= 90:
+	case pct <= 90:
 		return tcell.ColorYellow
 	default:
 		return tcell.ColorRed
@@ -588,98 +653,192 @@ func usageColor(s string) tcell.Color {
 
 // ==================== UI 渲染 ====================
 
-func initTable(table *tview.Table, vpsList []VPS) {
+const (
+	hlHeaderBg = tcell.Color254
+	hlHeaderFg = tcell.ColorBlack
+	hlCellBg   = tcell.Color252
+)
+
+type Monitor struct {
+	table       *tview.Table
+	sortColumn  int
+	sortAsc     bool
+	tableCells  [][]*tview.TableCell
+	headerCells []*tview.TableCell
+}
+
+func (m *Monitor) updateHeaders() {
 	headers := []string{"HOST", "CPU", "MEM", "DSK", "UPTIME", "DN/s", "UP/s", "DN Tot", "UP Tot"}
 	for i, h := range headers {
-		cell := tview.NewTableCell(h).
-			SetSelectable(false).
-			SetTextColor(tcell.ColorYellow)
-		if i == 0 || i == 4 {
-			cell.SetAlign(tview.AlignLeft)
-		} else {
-			cell.SetAlign(tview.AlignRight)
-		}
-		table.SetCell(0, i, cell)
-	}
-
-	for i := range vpsList {
-		row := i + 1
-		vpsList[i].cells = make([]*tview.TableCell, 9)
-		for c := 0; c < 9; c++ {
-			cell := tview.NewTableCell("")
-			if c == 0 || c == 4 {
-				cell.SetAlign(tview.AlignLeft)
-			} else {
-				cell.SetAlign(tview.AlignRight)
+		cell := m.headerCells[i]
+		if m.sortColumn == i {
+			arrow := "↓"
+			if m.sortAsc {
+				arrow = "↑"
 			}
-			vpsList[i].cells[c] = cell
-			table.SetCell(row, c, cell)
+			cell.SetText(fmt.Sprintf("%s(%d) %s", h, i+1, arrow)).
+				SetTextColor(hlHeaderFg).
+				SetBackgroundColor(hlHeaderBg).
+				SetAttributes(tcell.AttrBold)
+		} else {
+			cell.SetText(fmt.Sprintf("%s(%d)", h, i+1)).
+				SetTextColor(tcell.ColorYellow).
+				SetBackgroundColor(tcell.ColorDefault).
+				SetAttributes(tcell.AttrNone)
 		}
 	}
 }
 
-// updateVPSRow 独立更新单个 VPS 的 UI 行
-func updateVPSRow(cells []*tview.TableCell, v *vpView) {
-	var color tcell.Color = tcell.ColorWhite
-	if v.Dead {
-		color = tcell.ColorRed
-	} else if !v.Online {
-		color = tcell.ColorYellow
+func (m *Monitor) renderTable(vpsList []VPS) {
+	n := len(vpsList)
+	indices := make([]int, n)
+	for i := range indices {
+		indices[i] = i
 	}
 
-	cells[0].SetText(v.Name).SetTextColor(color)
+	if m.sortColumn >= 0 {
+		if m.sortColumn == 0 {
+			names := make([]string, n)
+			for i := range vpsList {
+				vpsList[i].mu.Lock()
+				names[i] = vpsList[i].Name
+				vpsList[i].mu.Unlock()
+			}
+			sort.Slice(indices, func(i, j int) bool {
+				if m.sortAsc {
+					return names[indices[i]] < names[indices[j]]
+				}
+				return names[indices[i]] > names[indices[j]]
+			})
+		} else {
+			keys := make([]float64, n)
+			for i := range vpsList {
+				vpsList[i].mu.Lock()
+				v := &vpsList[i]
+				switch m.sortColumn {
+				case 1:
+					keys[i] = v.CPUPct
+				case 2:
+					keys[i] = v.MemPct
+				case 3:
+					keys[i] = v.DiskPct
+				case 4:
+					keys[i] = float64(v.UptimeSecs)
+				case 5:
+					keys[i] = v.RXSpeedB
+				case 6:
+					keys[i] = v.TXSpeedB
+				case 7:
+					keys[i] = float64(v.RXTotalB)
+				case 8:
+					keys[i] = float64(v.TXTotalB)
+				}
+				vpsList[i].mu.Unlock()
+			}
+			sort.Slice(indices, func(i, j int) bool {
+				if m.sortAsc {
+					return keys[indices[i]] < keys[indices[j]]
+				}
+				return keys[indices[i]] > keys[indices[j]]
+			})
+		}
+	}
 
-	if v.Dead {
-		cells[1].SetText("DEAD").SetTextColor(color)
-		for c := 2; c < 9; c++ {
-			cells[c].SetText("").SetTextColor(color)
+	m.updateHeaders()
+
+	for newRow, oldIdx := range indices {
+		v := &vpsList[oldIdx]
+		cells := m.tableCells[newRow]
+
+		for c := 0; c < 9; c++ {
+			if c == m.sortColumn {
+				cells[c].SetBackgroundColor(hlCellBg)
+			} else {
+				cells[c].SetBackgroundColor(tcell.ColorDefault)
+			}
 		}
-	} else if !v.Online {
-		cells[1].SetText("ERR").SetTextColor(color)
-		for c := 2; c < 9; c++ {
-			cells[c].SetText("").SetTextColor(color)
+
+		v.mu.Lock()
+
+		var color tcell.Color = tcell.ColorWhite
+		if v.Dead {
+			color = tcell.ColorRed
+		} else if !v.Online {
+			color = tcell.ColorYellow
 		}
-	} else {
-		cells[1].SetText(v.CPU).SetTextColor(usageColor(v.CPU))
-		cells[2].SetText(v.Mem).SetTextColor(usageColor(v.Mem))
-		cells[3].SetText(v.Disk).SetTextColor(usageColor(v.Disk))
-		cells[4].SetText(v.Uptime).SetTextColor(tcell.ColorWhite)
-		cells[5].SetText(v.RXSpeed).SetTextColor(tcell.ColorLightBlue)
-		cells[6].SetText(v.TXSpeed).SetTextColor(tcell.ColorLightGreen)
-		cells[7].SetText(v.RXTotal).SetTextColor(tcell.ColorWhite)
-		cells[8].SetText(v.TXTotal).SetTextColor(tcell.ColorWhite)
+
+		cells[0].SetText(v.Name).SetTextColor(color)
+
+		if v.Dead {
+			cells[1].SetText("DEAD").SetTextColor(color)
+			for c := 2; c < 9; c++ {
+				cells[c].SetText("").SetTextColor(color)
+			}
+		} else if !v.Online {
+			cells[1].SetText("ERR").SetTextColor(color)
+			for c := 2; c < 9; c++ {
+				cells[c].SetText("").SetTextColor(color)
+			}
+		} else {
+			cells[1].SetText(v.CPU).SetTextColor(usageColor(v.CPUPct))
+			cells[2].SetText(v.Mem).SetTextColor(usageColor(v.MemPct))
+			cells[3].SetText(v.Disk).SetTextColor(usageColor(v.DiskPct))
+			cells[4].SetText(v.Uptime).SetTextColor(tcell.ColorWhite)
+			cells[5].SetText(v.RXSpeed).SetTextColor(tcell.ColorLightBlue)
+			cells[6].SetText(v.TXSpeed).SetTextColor(tcell.ColorLightGreen)
+			cells[7].SetText(v.RXTotal).SetTextColor(tcell.ColorWhite)
+			cells[8].SetText(v.TXTotal).SetTextColor(tcell.ColorWhite)
+		}
+
+		v.mu.Unlock()
+	}
+}
+
+func (m *Monitor) initTable(vpsList []VPS) {
+	m.headerCells = make([]*tview.TableCell, 9)
+	for i := 0; i < 9; i++ {
+		cell := tview.NewTableCell("").
+			SetSelectable(false).
+			SetTextColor(tcell.ColorYellow).
+			SetAlign(tview.AlignCenter)
+		m.headerCells[i] = cell
+		m.table.SetCell(0, i, cell)
+	}
+	m.updateHeaders()
+
+	m.tableCells = make([][]*tview.TableCell, len(vpsList))
+	for i := range vpsList {
+		m.tableCells[i] = make([]*tview.TableCell, 9)
+		for c := 0; c < 9; c++ {
+			cell := tview.NewTableCell("")
+			if c == 4 {
+				cell.SetAlign(tview.AlignCenter)
+			} else if c == 0 {
+				cell.SetAlign(tview.AlignLeft)
+			} else {
+				cell.SetAlign(tview.AlignRight)
+			}
+			m.tableCells[i][c] = cell
+			m.table.SetCell(i+1, c, cell)
+		}
 	}
 }
 
 // ==================== 主流程 ====================
 
-// doCollect 执行单次采集并推送到 UI
-func doCollect(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout time.Duration, sem chan struct{}, app *tview.Application) {
+func doCollect(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout, refreshInterval time.Duration, sem chan struct{}) {
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
 	case <-ctx.Done():
 		return
 	}
-
-	collectVPS(ctx, vps, sshConfig, connectTimeout, cmdTimeout)
-
-	// 拷贝当前状态，安全地传给 UI 线程
-	view := &vpView{
-		Name: vps.Name, CPU: vps.CPU, Mem: vps.Mem, Disk: vps.Disk, Uptime: vps.Uptime,
-		RXSpeed: vps.RXSpeed, TXSpeed: vps.TXSpeed, RXTotal: vps.RXTotal, TXTotal: vps.TXTotal,
-		Online: vps.Online, Dead: vps.Dead,
-	}
-
-	app.QueueUpdateDraw(func() {
-		updateVPSRow(vps.cells, view)
-	})
+	collectVPS(ctx, vps, sshConfig, connectTimeout, cmdTimeout, refreshInterval)
 }
 
-// collectLoop 每个 VPS 独立的异步循环
-func collectLoop(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout, refreshInterval time.Duration, sem chan struct{}, app *tview.Application) {
-	// 首次立即执行
-	doCollect(ctx, vps, sshConfig, connectTimeout, cmdTimeout, sem, app)
+func collectLoop(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, connectTimeout, cmdTimeout, refreshInterval time.Duration, sem chan struct{}, wg *sync.WaitGroup) {
+	defer wg.Done()
+	doCollect(ctx, vps, sshConfig, connectTimeout, cmdTimeout, refreshInterval, sem)
 
 	ticker := time.NewTicker(refreshInterval)
 	defer ticker.Stop()
@@ -689,7 +848,40 @@ func collectLoop(ctx context.Context, vps *VPS, sshConfig *ssh.ClientConfig, con
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			doCollect(ctx, vps, sshConfig, connectTimeout, cmdTimeout, sem, app)
+			doCollect(ctx, vps, sshConfig, connectTimeout, cmdTimeout, refreshInterval, sem)
+		}
+	}
+}
+
+func printExitReport(vpsList []VPS) {
+	var failed []string
+	var mismatchVPs []*VPS
+	for i := range vpsList {
+		v := &vpsList[i]
+		if !v.Online || v.Dead {
+			failed = append(failed, fmt.Sprintf("%s: %s", v.Name, v.LastErr))
+		}
+		if v.keyMismatch {
+			mismatchVPs = append(mismatchVPs, v)
+		}
+	}
+
+	if len(failed) > 0 {
+		fmt.Println("\n=== Exit Report ===")
+		for _, msg := range failed {
+			fmt.Println(msg)
+		}
+	}
+
+	if len(mismatchVPs) > 0 {
+		fmt.Println("\n=== Host Key Mismatch ===")
+		fmt.Println("The following servers have changed fingerprints. Please verify safety before proceeding:")
+		for _, v := range mismatchVPs {
+			target := v.Host
+			if v.Port != 22 {
+				target = fmt.Sprintf("[%s]:%d", v.Host, v.Port)
+			}
+			fmt.Printf("  ssh-keygen -R '%s'\n", target)
 		}
 	}
 }
@@ -725,6 +917,7 @@ func main() {
 	connectTimeout := time.Duration(cfg.ConnectTimeout) * time.Second
 	cmdTimeout := time.Duration(cfg.CommandTimeout) * time.Second
 	refreshInterval := time.Duration(cfg.RefreshInterval) * time.Second
+	maxRefreshTime := *cfg.MaxRefreshTime
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -737,11 +930,17 @@ func main() {
 		SetBorders(false).
 		SetSelectable(true, false).
 		SetFixed(1, 0)
-	table.SetTitle(fmt.Sprintf(" VPS Monitor (Refresh: %ds) - Press 'q' or Ctrl+C to quit ", cfg.RefreshInterval)).
+	table.SetBackgroundColor(tcell.ColorDefault)
+	table.SetTitle(fmt.Sprintf(" VPS Monitor | Refresh: %ds | Max: %ds | Sort: [1-9] Toggle | [0] Reset | [q/Ctrl+C] Quit ", cfg.RefreshInterval, maxRefreshTime)).
 		SetTitleAlign(tview.AlignLeft).
 		SetBorder(true)
 
-	initTable(table, vpsList)
+	m := &Monitor{
+		table:      table,
+		sortColumn: -1,
+		sortAsc:    false,
+	}
+	m.initTable(vpsList)
 
 	go func() {
 		<-sigCh
@@ -749,58 +948,77 @@ func main() {
 		app.Stop()
 	}()
 
+	if maxRefreshTime > 0 {
+		go func() {
+			select {
+			case <-time.After(time.Duration(maxRefreshTime) * time.Second):
+				cancel()
+				app.Stop()
+			case <-ctx.Done():
+			}
+		}()
+	}
+
 	app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		if event.Key() == tcell.KeyCtrlC || event.Key() == tcell.KeyEsc || event.Rune() == 'q' {
+		switch event.Key() {
+		case tcell.KeyCtrlC, tcell.KeyEsc:
 			cancel()
 			app.Stop()
 			return nil
 		}
+		switch event.Rune() {
+		case 'q':
+			cancel()
+			app.Stop()
+			return nil
+		case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			col := int(event.Rune() - '1')
+			if m.sortColumn == col {
+				m.sortAsc = !m.sortAsc
+			} else {
+				m.sortColumn = col
+				m.sortAsc = false
+			}
+			m.renderTable(vpsList)
+		case '0':
+			m.sortColumn = -1
+			m.sortAsc = false
+			m.renderTable(vpsList)
+		}
 		return event
 	})
 
-	// 全局并发信号量，防止 VPS 数量过多时同时发起海量连接
 	sem := make(chan struct{}, cfg.MaxConcurrency)
 
-	// 为每个 VPS 启动独立的采集 goroutine
+	var wg sync.WaitGroup
 	for i := range vpsList {
-		go collectLoop(ctx, &vpsList[i], sshConfigs[i], connectTimeout, cmdTimeout, refreshInterval, sem, app)
+		wg.Add(1)
+		go collectLoop(ctx, &vpsList[i], sshConfigs[i], connectTimeout, cmdTimeout, refreshInterval, sem, &wg)
 	}
+
+	uiTicker := time.NewTicker(1000 * time.Millisecond)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				uiTicker.Stop()
+				return
+			case <-uiTicker.C:
+				app.QueueUpdateDraw(func() {
+					m.renderTable(vpsList)
+				})
+			}
+		}
+	}()
 
 	if err := app.SetRoot(table, true).Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "UI error: %v\n", err)
 	}
 
-	// 退出报告与 Host Key 清理命令生成
-	var failed []string
-	var mismatchVPs []*VPS
-	for i := range vpsList {
-		v := &vpsList[i]
-		if !v.Online || v.Dead {
-			failed = append(failed, fmt.Sprintf("%s: %s", v.Name, v.LastErr))
-		}
-		if v.keyMismatch != nil {
-			mismatchVPs = append(mismatchVPs, v)
-		}
-	}
+	cancel()
+	wg.Wait()
 
-	if len(failed) > 0 {
-		fmt.Println("\n=== 退出报告 ===")
-		for _, msg := range failed {
-			fmt.Println(msg)
-		}
-	}
-
-	if len(mismatchVPs) > 0 {
-		fmt.Println("\n=== Host Key Mismatch 清理命令 ===")
-		fmt.Println("以下服务器指纹变更，请确认安全后执行：")
-		for _, v := range mismatchVPs {
-			target := v.Host
-			if v.Port != 22 {
-				target = fmt.Sprintf("[%s]:%d", v.Host, v.Port)
-			}
-			fmt.Printf("  ssh-keygen -R '%s'\n", target)
-		}
-	}
+	printExitReport(vpsList)
 
 	for i := range vpsList {
 		vpsList[i].closeClient()

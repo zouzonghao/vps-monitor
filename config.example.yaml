@@ -1,0 +1,41 @@
+# VPS Monitor 配置文件示例
+
+# SSH 私钥路径（必填）
+ssh_key: "~/.ssh/id_ed25519"
+
+# 全局默认 SSH 用户名（可被服务器级别覆盖）
+ssh_user: "root"
+
+# SSH 连接超时（秒）
+connect_timeout: 5
+
+# 远程命令执行超时（秒）
+command_timeout: 10
+
+# 数据获取间隔（秒）
+refresh_interval: 3
+
+# 最大运行时间，（秒，0=无限）
+# max_refresh_time: 300
+
+# 最大并发 SSH 连接数
+max_concurrency: 20
+
+# 已知主机密钥文件路径
+known_hosts_file: "~/.ssh/known_hosts_vps"
+
+# 服务器列表
+servers:
+  - name: "东京 VPS"
+    host: "192.168.1.100"
+    port: 22
+    ssh_user: "admin"      # 可选，覆盖全局 ssh_user
+    ssh_key: "~/.ssh/tokyo_key"  # 可选，覆盖全局 ssh_key
+
+  - name: "新加坡 VPS"
+    host: "sg.666666.xyz"
+    port: 22
+
+  - name: "美西 VPS"
+    host: "10.0.0.50"
+    port: 2222

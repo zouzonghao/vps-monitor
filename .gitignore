@@ -1,2 +1,35 @@
-*.yaml
+# 敏感配置（用户私有）
+config.yaml
+*.local.yaml
+
+# 构建产物
 vps-monitor
+vps-monitor.exe
+/vps-monitor
+/dist/
+/build/
+
+# Go 测试与覆盖率
+*.test
+*.out
+coverage.html
+coverage.txt
+
+# IDE 与编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# 临时文件
+*.tmp
+*.bak
+*.log
+
+# 依赖缓存
+/vendor/
+
+# 强制忽略：明确不追踪的 yaml 文件
+# 当前仅排除用户私有配置；config.example.yaml 显式通过 `git add -f` 加入版本库
